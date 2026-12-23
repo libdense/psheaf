@@ -1,0 +1,740 @@
+#define _POSIX_C_SOURCE 200809L
+/* psheaf_core.c — Pure-Softspace Cellular Sheaf Cohomology (H^0, H^1) & Minimal N2 Repair
+ * Zero heap allocation, zero hot LUTs, zero libm, <= 16 KiB L1d hot cavity.
+ * Dual-compiles to ISO C11 native CLI (-DPSHEAF_NATIVE_MAIN) and 0-import wasm32-simd128.
+ */
+#include "../include/psheaf_abi.h"
+
+#ifdef PSHEAF_NATIVE_MAIN
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+/* Freestanding byte zero/copy helpers (0 libc imports in wasm32) */
+static void ps_zero_bytes(void *dst, size_t n) {
+    uint8_t *p = (uint8_t *)dst;
+    for (size_t i = 0u; i < n; ++i) p[i] = 0u;
+}
+
+static void ps_copy_bytes(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (size_t i = 0u; i < n; ++i) d[i] = s[i];
+}
+
+static int ps_cmp_bytes(const void *a, const void *b, size_t n) {
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    for (size_t i = 0u; i < n; ++i) {
+        if (pa[i] != pb[i]) return (int)pa[i] - (int)pb[i];
+    }
+    return 0;
+}
+
+/* L1 O(changed) incremental seal update */
+static void ps_l1_seal_apply(PsIncSeal20 *s, uint64_t old_digest, uint64_t new_digest) {
+    s->xor_acc ^= old_digest ^ new_digest;
+    s->sum_acc = (s->sum_acc - old_digest) + new_digest;
+    s->change_count++;
+}
+
+static uint64_t ps_edge_digest(const PsEdge16 *e, uint64_t key) {
+    uint64_t w0 = ((uint64_t)e->u) | ((uint64_t)e->v << 16u) |
+                  ((uint64_t)e->rho_u << 32u) | ((uint64_t)e->rho_v << 48u);
+    uint64_t w1 = ((uint64_t)e->offset) | ((uint64_t)e->weight << 16u) |
+                  ((uint64_t)e->pass_h_tag << 32u);
+    return ps_siparx_mix(w0, w1, key);
+}
+
+static void ps_set_active_bit(PsCavity16K *cav, uint32_t idx, int active) {
+    if (idx < 64u) {
+        uint64_t bit = 1ULL << idx;
+        if (active) cav->active_edge_mask_lo |= bit;
+        else cav->active_edge_mask_lo &= ~bit;
+    } else if (idx < PS_MAX_EDGES) {
+        uint64_t bit = 1ULL << (idx - 64u);
+        if (active) cav->active_edge_mask_hi |= bit;
+        else cav->active_edge_mask_hi &= ~bit;
+    }
+}
+
+static void ps_set_cocycle_bit(PsCavity16K *cav, uint32_t idx) {
+    if (idx < 64u) cav->cocycle_mask_lo |= (1ULL << idx);
+    else if (idx < PS_MAX_EDGES) cav->cocycle_mask_hi |= (1ULL << (idx - 64u));
+}
+
+void psheaf_init(PsCavity16K *cav, uint32_t n_verts, uint32_t field_mode, uint64_t hwm1_key) {
+    ps_zero_bytes(cav, sizeof(*cav));
+    if (n_verts > PS_MAX_VERTS) n_verts = PS_MAX_VERTS;
+    cav->n_verts = n_verts;
+    cav->field_mode = (field_mode == PS_FIELD_F65521) ? PS_FIELD_F65521 : PS_FIELD_F2;
+    cav->hwm1_key = (hwm1_key != 0u) ? hwm1_key : 0x5053484541463031ULL;
+    cav->epoch = 1u;
+}
+
+int psheaf_add_edge(PsCavity16K *cav, uint16_t u, uint16_t v,
+                    uint16_t rho_u, uint16_t rho_v, uint16_t offset, uint16_t weight) {
+    if (!cav || cav->n_edges >= PS_MAX_EDGES) return PS_ERR_BOUNDS;
+    if (u >= cav->n_verts || v >= cav->n_verts) return PS_ERR_BOUNDS;
+    uint32_t idx = cav->n_edges++;
+    PsEdge16 *e = &cav->edges[idx];
+    e->u = u;
+    e->v = v;
+    if (cav->field_mode == PS_FIELD_F2) {
+        e->rho_u = (uint16_t)(rho_u & 1u);
+        e->rho_v = (uint16_t)(rho_v & 1u);
+        e->offset = (uint16_t)(offset & 1u);
+    } else {
+        e->rho_u = ps_fq_reduce(rho_u);
+        e->rho_v = ps_fq_reduce(rho_v);
+        e->offset = ps_fq_reduce(offset);
+    }
+    e->weight = (weight == 0u) ? 1u : weight;
+    uint32_t n3a = (e->rho_u == 0u && e->rho_v == 0u && e->offset == 0u)
+                   ? PS_N3A_VACUUM : PS_N3A_ACTIVE;
+    e->pass_h_tag = ps_edge_pass_h_compute(e, n3a, 0u, cav->hwm1_key);
+    ps_set_active_bit(cav, idx, n3a != PS_N3A_VACUUM);
+    ps_l1_seal_apply(&cav->l1_seal, 0u, ps_edge_digest(e, cav->hwm1_key));
+    return (int)idx;
+}
+
+/* Exact F_2 64-wide SWAR bit-sliced Gaussian elimination (0 LUTs, 0 heap)
+ * Each equation i: (rho_u * s[u]) ^ (rho_v * s[v]) = offset (mod 2).
+ * Pivots are stored in cav->scratch.f2_rows[0..63] with RHS in bit 63?
+ * To support full 64 vertices [0..63], we store 64-bit variable mask in f2_rows[0..63]
+ * and RHS bits in a single uint64_t pivot_rhs register! */
+static void psheaf_solve_f2(PsCavity16K *cav, uint64_t *evals_out) {
+    uint64_t piv_mask[PS_MAX_VERTS];
+    uint64_t piv_rhs = 0ULL;
+    uint64_t piv_present = 0ULL;
+    uint32_t rank = 0u;
+    uint32_t dim_h1 = 0u;
+    uint64_t evals = 0u;
+
+    for (uint32_t i = 0u; i < PS_MAX_VERTS; ++i) piv_mask[i] = 0ULL;
+    cav->cocycle_mask_lo = 0ULL;
+    cav->cocycle_mask_hi = 0ULL;
+
+    /* Walk ONLY active edges via N3a ctz64 vacuum-skip bitmasks! */
+    for (uint32_t half = 0u; half < 2u; ++half) {
+        uint64_t mask = (half == 0u) ? cav->active_edge_mask_lo : cav->active_edge_mask_hi;
+        uint32_t base = half * 64u;
+        uint32_t limit = (cav->n_edges > base) ? (cav->n_edges - base) : 0u;
+        if (limit > 64u) limit = 64u;
+        uint64_t valid = (limit == 64u) ? ~0ULL : ((1ULL << limit) - 1ULL);
+        uint64_t skipped = valid & ~mask;
+        while (skipped) {
+            cav->vacuum_skips++;
+            skipped &= (skipped - 1ULL);
+        }
+        uint64_t rem = mask & valid;
+        while (rem) {
+            uint32_t bit = ps_ctz64(rem);
+            rem &= (rem - 1ULL);
+            uint32_t ei = base + bit;
+            const PsEdge16 *e = &cav->edges[ei];
+            uint64_t row = 0ULL;
+            if (e->rho_u & 1u) row ^= (1ULL << e->u);
+            if (e->rho_v & 1u) row ^= (1ULL << e->v);
+            uint64_t rhs = (uint64_t)(e->offset & 1u);
+            evals++;
+
+            /* Eliminate against existing basis */
+            while (row != 0ULL) {
+                uint32_t p = ps_ctz64(row);
+                if ((piv_present >> p) & 1ULL) {
+                    row ^= piv_mask[p];
+                    rhs ^= ((piv_rhs >> p) & 1ULL);
+                } else {
+                    piv_mask[p] = row;
+                    piv_present |= (1ULL << p);
+                    if (rhs) piv_rhs |= (1ULL << p);
+                    rank++;
+                    row = 0ULL;
+                    rhs = 0ULL;
+                    break;
+                }
+            }
+            if (rhs != 0ULL) {
+                /* 0 == 1 contradiction -> exact H^1 obstruction cocycle edge! */
+                dim_h1++;
+                ps_set_cocycle_bit(cav, ei);
+            }
+        }
+    }
+
+    /* Back-substitute a valid global section into stalk_val[] when dim_h1 == 0 */
+    uint64_t sol_bits = 0ULL;
+    for (int p = (int)cav->n_verts - 1; p >= 0; --p) {
+        if ((piv_present >> (uint32_t)p) & 1ULL) {
+            uint64_t m = piv_mask[p] & ~(1ULL << (uint32_t)p);
+            uint64_t parity = __builtin_parityll(m & sol_bits);
+            uint64_t bit_val = ((piv_rhs >> (uint32_t)p) & 1ULL) ^ parity;
+            if (bit_val) sol_bits |= (1ULL << (uint32_t)p);
+        }
+    }
+    for (uint32_t v = 0u; v < cav->n_verts; ++v) {
+        cav->stalk_val[v] = (uint16_t)((sol_bits >> v) & 1ULL);
+        cav->fq_sol[v] = cav->stalk_val[v];
+    }
+
+    cav->dim_h0 = (cav->n_verts >= rank) ? (cav->n_verts - rank) : 0u;
+    cav->dim_h1 = dim_h1;
+    if (evals_out) *evals_out = evals;
+}
+
+/* Exact F_65521 zero-LUT Barrett Gaussian elimination inside cav->scratch.fq_mat */
+static void psheaf_solve_f65521(PsCavity16K *cav, uint64_t *evals_out) {
+    uint64_t piv_present = 0ULL;
+    uint32_t rank = 0u;
+    uint32_t dim_h1 = 0u;
+    uint64_t evals = 0u;
+    uint32_t nv = cav->n_verts;
+    uint16_t cur[PS_MAX_VERTS];
+
+    ps_zero_bytes(cav->scratch.fq_mat, sizeof(cav->scratch.fq_mat));
+    ps_zero_bytes(cav->fq_rhs, sizeof(cav->fq_rhs));
+    cav->cocycle_mask_lo = 0ULL;
+    cav->cocycle_mask_hi = 0ULL;
+
+    for (uint32_t half = 0u; half < 2u; ++half) {
+        uint64_t mask = (half == 0u) ? cav->active_edge_mask_lo : cav->active_edge_mask_hi;
+        uint32_t base = half * 64u;
+        uint32_t limit = (cav->n_edges > base) ? (cav->n_edges - base) : 0u;
+        if (limit > 64u) limit = 64u;
+        uint64_t valid = (limit == 64u) ? ~0ULL : ((1ULL << limit) - 1ULL);
+        uint64_t skipped = valid & ~mask;
+        while (skipped) {
+            cav->vacuum_skips++;
+            skipped &= (skipped - 1ULL);
+        }
+        uint64_t rem = mask & valid;
+        while (rem) {
+            uint32_t bit = ps_ctz64(rem);
+            rem &= (rem - 1ULL);
+            uint32_t ei = base + bit;
+            const PsEdge16 *e = &cav->edges[ei];
+            for (uint32_t c = 0u; c < nv; ++c) cur[c] = 0u;
+            /* Equation: rho_u * s[u] - rho_v * s[v] = offset (mod 65521) */
+            cur[e->u] = ps_fq_add(cur[e->u], e->rho_u);
+            cur[e->v] = ps_fq_sub(cur[e->v], e->rho_v);
+            uint16_t rhs = e->offset;
+            evals++;
+
+            int inserted = 0;
+            for (uint32_t p = 0u; p < nv; ++p) {
+                uint16_t coeff = cur[p];
+                if (coeff == 0u) continue;
+                if ((piv_present >> p) & 1ULL) {
+                    const uint16_t *prow = cav->scratch.fq_mat[p];
+                    for (uint32_t c = p; c < nv; ++c) {
+                        if (prow[c] != 0u) {
+                            cur[c] = ps_fq_sub(cur[c], ps_fq_mul(coeff, prow[c]));
+                        }
+                    }
+                    rhs = ps_fq_sub(rhs, ps_fq_mul(coeff, cav->fq_rhs[p]));
+                } else {
+                    uint16_t inv_c = ps_fq_inv(coeff);
+                    for (uint32_t c = p; c < nv; ++c) {
+                        cav->scratch.fq_mat[p][c] = ps_fq_mul(cur[c], inv_c);
+                    }
+                    cav->fq_rhs[p] = ps_fq_mul(rhs, inv_c);
+                    piv_present |= (1ULL << p);
+                    rank++;
+                    inserted = 1;
+                    break;
+                }
+            }
+            if (!inserted && rhs != 0u) {
+                dim_h1++;
+                ps_set_cocycle_bit(cav, ei);
+            }
+        }
+    }
+
+    /* Back-substitution for canonical global section when dim_h1 == 0 */
+    for (uint32_t v = 0u; v < nv; ++v) cav->fq_sol[v] = 0u;
+    for (int p = (int)nv - 1; p >= 0; --p) {
+        if ((piv_present >> (uint32_t)p) & 1ULL) {
+            uint16_t acc = cav->fq_rhs[p];
+            for (uint32_t c = (uint32_t)p + 1u; c < nv; ++c) {
+                uint16_t a = cav->scratch.fq_mat[p][c];
+                if (a != 0u) acc = ps_fq_sub(acc, ps_fq_mul(a, cav->fq_sol[c]));
+            }
+            cav->fq_sol[p] = acc;
+        }
+        cav->stalk_val[p] = cav->fq_sol[p];
+    }
+
+    cav->dim_h0 = (nv >= rank) ? (nv - rank) : 0u;
+    cav->dim_h1 = dim_h1;
+    if (evals_out) *evals_out = evals;
+}
+
+/* Bidirectional fail-closed HWM1 cohomology compute */
+int psheaf_compute_hwm1(PsCavity16K *cav, const PsHwm1Frame32 *req, PsHwm1Frame64 *resp) {
+    if (!cav || !req || !resp) return PS_ERR_BOUNDS;
+    /* MANDATORY AP-8 INBOUND VERIFICATION BEFORE ANY COMPUTE */
+    if (!ps_hwm1_verify32_inbound(req, cav->hwm1_key)) {
+        ps_zero_bytes(resp, sizeof(*resp));
+        return PS_ERR_HWM1_TAMPER;
+    }
+    /* Verify standalone Pass-H tags on all edges */
+    for (uint32_t i = 0u; i < cav->n_edges; ++i) {
+        if (!ps_edge_pass_h_verify(&cav->edges[i], cav->hwm1_key)) {
+            ps_zero_bytes(resp, sizeof(*resp));
+            return PS_ERR_PASS_H_TAMPER;
+        }
+    }
+
+    uint64_t evals = 0u;
+    if (cav->field_mode == PS_FIELD_F2) psheaf_solve_f2(cav, &evals);
+    else psheaf_solve_f65521(cav, &evals);
+
+    cav->epoch++;
+    uint64_t sink = ps_siparx_mix(
+        ((uint64_t)cav->dim_h0 << 32u) | (uint64_t)cav->dim_h1,
+        cav->cocycle_mask_lo ^ ps_rotl64(cav->cocycle_mask_hi, 17u),
+        cav->hwm1_key);
+    for (uint32_t v = 0u; v < cav->n_verts; ++v) {
+        sink = ps_siparx_mix(sink, (uint64_t)cav->stalk_val[v], cav->hwm1_key);
+    }
+
+    /* Update zero-IPC RCU blackboard (perturbation-coupled, AP-7b clean) */
+    cav->rcu_blackboard[0] = sink;
+    cav->rcu_blackboard[1] = ((uint64_t)cav->dim_h0 << 32u) | (uint64_t)cav->dim_h1;
+    cav->rcu_blackboard[2] = cav->cocycle_mask_lo;
+    cav->rcu_blackboard[3] = cav->l1_seal.xor_acc;
+
+    ps_zero_bytes(resp, sizeof(*resp));
+    resp->opcode = req->opcode;
+    resp->field_mode = (uint8_t)cav->field_mode;
+    resp->n_verts = (uint16_t)cav->n_verts;
+    resp->n_edges = (uint16_t)cav->n_edges;
+    resp->dim_h0 = (uint16_t)cav->dim_h0;
+    resp->dim_h1 = (uint16_t)cav->dim_h1;
+    resp->repaired_cnt = (uint16_t)cav->n2_count;
+    resp->cocycle_mask_lo = cav->cocycle_mask_lo;
+    resp->cocycle_mask_hi = cav->cocycle_mask_hi;
+    resp->eval_count = evals;
+    resp->sink_hash = sink;
+    resp->seal_l1_lo = cav->l1_seal.xor_acc;
+    ps_hwm1_sign64(resp, cav->hwm1_key);
+    return PS_OK;
+}
+
+/* Minimal N2 sparse XOR repair collapsing H^1 -> 0 with exact N5 undo recording */
+int psheaf_repair_n2_hwm1(PsCavity16K *cav, const PsHwm1Frame32 *req, PsHwm1Frame64 *resp) {
+    int rc = psheaf_compute_hwm1(cav, req, resp);
+    if (rc != PS_OK) return rc;
+    if (cav->dim_h1 == 0u) return PS_OK;
+
+    uint32_t repaired_now = 0u;
+    for (uint32_t half = 0u; half < 2u; ++half) {
+        uint64_t cm = (half == 0u) ? cav->cocycle_mask_lo : cav->cocycle_mask_hi;
+        uint32_t base = half * 64u;
+        while (cm) {
+            uint32_t bit = ps_ctz64(cm);
+            cm &= (cm - 1ULL);
+            uint32_t ei = base + bit;
+            if (ei >= cav->n_edges) continue;
+            PsEdge16 *e = &cav->edges[ei];
+            uint64_t old_dig = ps_edge_digest(e, cav->hwm1_key);
+            uint32_t prev_n3a = (e->pass_h_tag >> 30u) & 3u;
+            uint16_t target_off = 0u;
+            if (cav->field_mode == PS_FIELD_F2) {
+                uint16_t lhs = (uint16_t)(((e->rho_u & 1u) * (cav->stalk_val[e->u] & 1u)) ^
+                                          ((e->rho_v & 1u) * (cav->stalk_val[e->v] & 1u)));
+                target_off = lhs;
+            } else {
+                uint16_t lhs = ps_fq_sub(ps_fq_mul(e->rho_u, cav->stalk_val[e->u]),
+                                         ps_fq_mul(e->rho_v, cav->stalk_val[e->v]));
+                target_off = lhs;
+            }
+            uint16_t xor_off = (uint16_t)(e->offset ^ target_off);
+            if (cav->n5_top < PS_N5_UNDO_SLOTS) {
+                PsN5Undo16 *u = &cav->n5_undo[cav->n5_top++];
+                u->edge_idx = (uint16_t)ei;
+                u->xor_offset = xor_off;
+                u->xor_rho_v = 0u;
+                u->prev_n3a = (uint16_t)prev_n3a;
+                u->prev_seal_xor = cav->l1_seal.xor_acc;
+            } else {
+                cav->undo_overflows++;
+            }
+            if (cav->n2_count < PS_N2_VAULT_SLOTS) {
+                PsN2Delta16 *d = &cav->n2_vault[cav->n2_count++];
+                d->edge_idx = (uint16_t)ei;
+                d->xor_offset = xor_off;
+                d->xor_rho_v = 0u;
+                d->active = 1u;
+                d->delta_mac = ps_siparx_mix((uint64_t)ei, (uint64_t)xor_off, cav->hwm1_key);
+            }
+            e->offset ^= xor_off;
+            e->pass_h_tag = ps_edge_pass_h_compute(e, PS_N3A_REPAIRED_N2, 0u, cav->hwm1_key);
+            uint64_t new_dig = ps_edge_digest(e, cav->hwm1_key);
+            ps_l1_seal_apply(&cav->l1_seal, old_dig, new_dig);
+            repaired_now++;
+        }
+    }
+
+    /* Re-certify H^1 == 0 via fresh cohomology solve */
+    rc = psheaf_compute_hwm1(cav, req, resp);
+    if (rc != PS_OK) return rc;
+    resp->repaired_cnt = (uint16_t)repaired_now;
+    ps_hwm1_sign64(resp, cav->hwm1_key);
+    return (cav->dim_h1 == 0u) ? PS_OK : PS_ERR_UNREPAIRABLE;
+}
+
+/* Exact involutory N5 XOR rewind (memcmp == 0 restoration) */
+int psheaf_rewind_n5(PsCavity16K *cav, uint32_t steps) {
+    if (!cav) return PS_ERR_BOUNDS;
+    if (steps == 0u || cav->n5_top == 0u) return PS_ERR_UNDO_EMPTY;
+    uint32_t done = 0u;
+    while (done < steps && cav->n5_top > 0u) {
+        PsN5Undo16 u = cav->n5_undo[--cav->n5_top];
+        PsEdge16 *e = &cav->edges[u.edge_idx];
+        uint64_t cur_dig = ps_edge_digest(e, cav->hwm1_key);
+        e->offset ^= u.xor_offset;
+        e->rho_v ^= u.xor_rho_v;
+        e->pass_h_tag = ps_edge_pass_h_compute(e, u.prev_n3a, 0u, cav->hwm1_key);
+        uint64_t restored_dig = ps_edge_digest(e, cav->hwm1_key);
+        ps_l1_seal_apply(&cav->l1_seal, cur_dig, restored_dig);
+        if (cav->n2_count > 0u) cav->n2_count--;
+        done++;
+    }
+    return PS_OK;
+}
+
+/* Deterministic benchmark loop (0 heap, 0 LUT, N3a vacuum-skip active) */
+uint64_t psheaf_bench_ops(PsCavity16K *cav, uint32_t ops, uint32_t field_mode, uint32_t *vacuum_skips_out) {
+    uint64_t sink = 0x9E3779B97F4A7C15ULL;
+    PsHwm1Frame32 req;
+    PsHwm1Frame64 resp;
+    psheaf_init(cav, 16u, field_mode, 0x5053484541463031ULL);
+    for (uint16_t i = 0u; i < 15u; ++i) {
+        psheaf_add_edge(cav, i, (uint16_t)(i + 1u), 1u, 1u, (uint16_t)(i & 1u), 1u);
+    }
+    /* Add 16 vacuum edges (N3a = 0) + 1 cycle edge */
+    for (uint16_t i = 0u; i < 16u; ++i) {
+        psheaf_add_edge(cav, i, i, 0u, 0u, 0u, 1u);
+    }
+    psheaf_add_edge(cav, 15u, 0u, 1u, 1u, 1u, 1u);
+
+    ps_zero_bytes(&req, sizeof(req));
+    req.opcode = PS_OP_COMPUTE_H0_H1;
+    req.field_mode = (uint8_t)field_mode;
+    req.flags = 1u;
+
+    for (uint32_t t = 0u; t < ops; ++t) {
+        /* Perturb cycle edge offset via N2 XOR to prevent DCE */
+        PsEdge16 *ce = &cav->edges[31];
+        uint64_t old_d = ps_edge_digest(ce, cav->hwm1_key);
+        ce->offset ^= (uint16_t)((t & 1u) ? 1u : 0u);
+        ce->pass_h_tag = ps_edge_pass_h_compute(ce, PS_N3A_ACTIVE, 0u, cav->hwm1_key);
+        ps_l1_seal_apply(&cav->l1_seal, old_d, ps_edge_digest(ce, cav->hwm1_key));
+        req.epoch = t + 1u;
+        req.payload_hash = cav->l1_seal.xor_acc;
+        ps_hwm1_sign32(&req, cav->hwm1_key);
+        psheaf_compute_hwm1(cav, &req, &resp);
+        sink = ps_siparx_mix(sink, resp.sink_hash ^ resp.mac64, cav->hwm1_key);
+    }
+    if (vacuum_skips_out) *vacuum_skips_out = cav->vacuum_skips;
+    return sink;
+}
+
+/* Comprehensive deterministic selftest (bit-exact -O0 == -O3 == Clang == ASan == WASM) */
+int psheaf_selftest(PsCavity16K *cav, PsSelftestReport48 *rep) {
+    ps_zero_bytes(rep, sizeof(*rep));
+    rep->cavity_bytes = (uint32_t)sizeof(PsCavity16K);
+
+    PsHwm1Frame32 req;
+    PsHwm1Frame64 resp;
+    uint64_t h = 0x123456789ABCDEF0ULL;
+
+    /* 1. F_2 Penrose triangle paradox -> N2 repair -> N5 rewind exact memcmp */
+    psheaf_init(cav, 3u, PS_FIELD_F2, 0x5053484541463031ULL);
+    psheaf_add_edge(cav, 0u, 1u, 1u, 1u, 0u, 1u);
+    psheaf_add_edge(cav, 1u, 2u, 1u, 1u, 0u, 1u);
+    psheaf_add_edge(cav, 2u, 0u, 1u, 1u, 1u, 1u); /* odd cycle -> H^1 = 1! */
+    psheaf_add_edge(cav, 0u, 0u, 0u, 0u, 0u, 1u); /* N3a = 0 VACUUM edge */
+
+    PsEdge16 snap_edges[4];
+    ps_copy_bytes(snap_edges, cav->edges, sizeof(snap_edges));
+    uint64_t snap_seal_xor = cav->l1_seal.xor_acc;
+
+    ps_zero_bytes(&req, sizeof(req));
+    req.opcode = PS_OP_COMPUTE_H0_H1;
+    req.field_mode = PS_FIELD_F2;
+    req.flags = 1u;
+    req.epoch = 1u;
+    ps_hwm1_sign32(&req, cav->hwm1_key);
+
+    if (psheaf_compute_hwm1(cav, &req, &resp) != PS_OK || resp.dim_h1 != 1u || resp.dim_h0 != 1u) {
+        rep->f2_errors++;
+    }
+    h = ps_siparx_mix(h, resp.sink_hash, cav->hwm1_key);
+
+    req.opcode = PS_OP_REPAIR_N2;
+    ps_hwm1_sign32(&req, cav->hwm1_key);
+    if (psheaf_repair_n2_hwm1(cav, &req, &resp) != PS_OK || resp.dim_h1 != 0u) {
+        rep->f2_errors++;
+    }
+    h = ps_siparx_mix(h, resp.sink_hash, cav->hwm1_key);
+
+    if (psheaf_rewind_n5(cav, 1u) != PS_OK) rep->rewind_errors++;
+    if (ps_cmp_bytes(snap_edges, cav->edges, sizeof(snap_edges)) != 0 ||
+        cav->l1_seal.xor_acc != snap_seal_xor) {
+        rep->rewind_errors++;
+    }
+
+    uint32_t vac_total = cav->vacuum_skips;
+
+    /* 2. F_65521 weighted non-unit holonomy cycle + zero-LUT Barrett inverse check */
+    for (uint16_t a = 1u; a <= 128u; ++a) {
+        uint16_t inv_a = ps_fq_inv(a);
+        if (ps_fq_mul(a, inv_a) != 1u) rep->f65521_errors++;
+    }
+    psheaf_init(cav, 3u, PS_FIELD_F65521, 0x5053484541463031ULL);
+    psheaf_add_edge(cav, 0u, 1u, 3u, 5u, 7u, 1u);
+    psheaf_add_edge(cav, 1u, 2u, 5u, 7u, 11u, 1u);
+    /* Consistent sum would be 3*s0 - 7*s2 = 18; set offset = 19 -> exact H^1 = 1! */
+    psheaf_add_edge(cav, 0u, 2u, 3u, 7u, 19u, 1u);
+    psheaf_add_edge(cav, 0u, 0u, 0u, 0u, 0u, 1u); /* N3a = 0 VACUUM edge */
+
+    ps_zero_bytes(&req, sizeof(req));
+    req.opcode = PS_OP_COMPUTE_H0_H1;
+    req.field_mode = PS_FIELD_F65521;
+    req.flags = 1u;
+    req.epoch = 2u;
+    ps_hwm1_sign32(&req, cav->hwm1_key);
+    if (psheaf_compute_hwm1(cav, &req, &resp) != PS_OK || resp.dim_h1 != 1u) {
+        rep->f65521_errors++;
+    }
+    h = ps_siparx_mix(h, resp.sink_hash, cav->hwm1_key);
+
+    req.opcode = PS_OP_REPAIR_N2;
+    ps_hwm1_sign32(&req, cav->hwm1_key);
+    if (psheaf_repair_n2_hwm1(cav, &req, &resp) != PS_OK || resp.dim_h1 != 0u) {
+        rep->f65521_errors++;
+    }
+    h = ps_siparx_mix(h, resp.sink_hash, cav->hwm1_key);
+    if (psheaf_rewind_n5(cav, 1u) != PS_OK) rep->rewind_errors++;
+
+    /* 3. 128/128 standalone Pass-H single-bit tamper refusal on PsEdge16 */
+    rep->pass_h_tamper_tested = 128u;
+    for (uint32_t bit = 0u; bit < 128u; ++bit) {
+        uint8_t raw[16];
+        ps_copy_bytes(raw, &cav->edges[0], 16u);
+        raw[bit >> 3u] ^= (uint8_t)(1u << (bit & 7u));
+        PsEdge16 mutated;
+        ps_copy_bytes(&mutated, raw, 16u);
+        if (!ps_edge_pass_h_verify(&mutated, cav->hwm1_key)) rep->pass_h_tamper_caught++;
+    }
+
+    /* 4. 256/256 inbound PsHwm1Frame32 single-bit tamper refusal (AP-8 verified) */
+    rep->hwm1_tamper_tested = 256u;
+    for (uint32_t bit = 0u; bit < 256u; ++bit) {
+        uint8_t raw[32];
+        ps_copy_bytes(raw, &req, 32u);
+        raw[bit >> 3u] ^= (uint8_t)(1u << (bit & 7u));
+        PsHwm1Frame32 mutated;
+        ps_copy_bytes(&mutated, raw, 32u);
+        if (psheaf_compute_hwm1(cav, &mutated, &resp) == PS_ERR_HWM1_TAMPER) {
+            rep->hwm1_tamper_caught++;
+        }
+    }
+
+    /* 5. 64/64 Hutter 2x MDL dummy vacuum expansion rejections (NC_DummyVacuumMDL) */
+    for (uint64_t d = 1u; d <= 64u; ++d) {
+        if (!ps_hutter_2x_mdl_accept(0u, d)) rep->mdl_nc_rejected++;
+    }
+
+    rep->vacuum_skipped = vac_total + cav->vacuum_skips;
+    rep->selftest_hash = (uint32_t)(h ^ (h >> 32u));
+    rep->passed = (rep->f2_errors == 0u &&
+                   rep->f65521_errors == 0u &&
+                   rep->rewind_errors == 0u &&
+                   rep->pass_h_tamper_caught == 128u &&
+                   rep->hwm1_tamper_caught == 256u &&
+                   rep->mdl_nc_rejected == 64u) ? 1u : 0u;
+    return rep->passed ? PS_OK : PS_ERR_UNREPAIRABLE;
+}
+
+/* ---- Freestanding WASM Exports (0 host imports, <= 16 KiB static cavity) ---- */
+static PsCavity16K g_ps_cav;
+static PsSelftestReport48 g_ps_rep;
+static PsHwm1Frame64 g_ps_frame64;
+
+#if defined(__wasm__)
+#define PS_WASM_EXPORT __attribute__((visibility("default")))
+#else
+#define PS_WASM_EXPORT
+#endif
+
+PS_WASM_EXPORT const PsSelftestReport48 *psheaf_wasm_report_ptr(void) { return &g_ps_rep; }
+PS_WASM_EXPORT const PsHwm1Frame64 *psheaf_wasm_frame64_ptr(void) { return &g_ps_frame64; }
+
+PS_WASM_EXPORT uint32_t psheaf_wasm_selftest(void) {
+    psheaf_selftest(&g_ps_cav, &g_ps_rep);
+    return g_ps_rep.passed;
+}
+
+PS_WASM_EXPORT uint64_t psheaf_wasm_bench(uint32_t ops, uint32_t field_mode) {
+    uint32_t skips = 0u;
+    uint64_t sink = psheaf_bench_ops(&g_ps_cav, ops, field_mode, &skips);
+    g_ps_rep.vacuum_skipped = skips;
+    return sink;
+}
+
+PS_WASM_EXPORT uint32_t psheaf_wasm_demo_triangle(uint32_t repair_flag) {
+    PsHwm1Frame32 req;
+    psheaf_init(&g_ps_cav, 3u, PS_FIELD_F2, 0x5053484541463031ULL);
+    psheaf_add_edge(&g_ps_cav, 0u, 1u, 1u, 1u, 0u, 1u);
+    psheaf_add_edge(&g_ps_cav, 1u, 2u, 1u, 1u, 0u, 1u);
+    psheaf_add_edge(&g_ps_cav, 2u, 0u, 1u, 1u, 1u, 1u);
+    ps_zero_bytes(&req, sizeof(req));
+    req.opcode = repair_flag ? PS_OP_REPAIR_N2 : PS_OP_COMPUTE_H0_H1;
+    req.field_mode = PS_FIELD_F2;
+    req.flags = 1u;
+    req.epoch = 1u;
+    ps_hwm1_sign32(&req, g_ps_cav.hwm1_key);
+    if (repair_flag) psheaf_repair_n2_hwm1(&g_ps_cav, &req, &g_ps_frame64);
+    else psheaf_compute_hwm1(&g_ps_cav, &req, &g_ps_frame64);
+    return g_ps_frame64.dim_h1;
+}
+
+#ifdef PSHEAF_NATIVE_MAIN
+static long ps_vmhwm_kb(void) {
+    char buf[2048];
+    int fd = open("/proc/self/status", O_RDONLY);
+    if (fd < 0) return 0L;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) return 0L;
+    buf[n] = '\0';
+    const char *p = strstr(buf, "VmHWM:");
+    return p ? strtol(p + 6, NULL, 10) : 0L;
+}
+
+static double ps_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+static int ps_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+/* Read HWM1-signed 64-byte hex frame from stdin (composable pipe from pcausal --export-sheaf) */
+static int ps_cli_verify_hwm1_stdin(void) {
+    char buf[256];
+    if (!fgets(buf, (int)sizeof(buf), stdin)) {
+        fprintf(stderr, "psheaf: empty HWM1 stdin\n");
+        return 1;
+    }
+    uint8_t raw[64];
+    for (int i = 0; i < 64; ++i) {
+        int hi = ps_hex_nibble(buf[2 * i]);
+        int lo = ps_hex_nibble(buf[2 * i + 1]);
+        if (hi < 0 || lo < 0) {
+            fprintf(stderr, "psheaf: malformed hex HWM1 frame\n");
+            return 2;
+        }
+        raw[i] = (uint8_t)((hi << 4) | lo);
+    }
+    PsHwm1Frame64 in_f;
+    ps_copy_bytes(&in_f, raw, 64u);
+    uint64_t bridge_key = 0x5053484541463031ULL;
+    if (!ps_hwm1_verify64_inbound(&in_f, bridge_key)) {
+        fprintf(stderr, "psheaf: FAIL-CLOSED HWM1 inbound MAC mismatch!\n");
+        return 3;
+    }
+    /* Reconstruct the 3-edge Bell/Fine causal-marginal complex encoded in in_f.cocycle_mask_lo */
+    psheaf_init(&g_ps_cav, in_f.n_verts, in_f.field_mode, bridge_key);
+    uint64_t bits = in_f.cocycle_mask_lo;
+    uint16_t e0 = (uint16_t)(bits & 1ULL);
+    uint16_t e1 = (uint16_t)((bits >> 1u) & 1ULL);
+    uint16_t e2 = (uint16_t)((bits >> 2u) & 1ULL);
+    psheaf_add_edge(&g_ps_cav, 0u, 1u, 1u, 1u, e0, 1u);
+    psheaf_add_edge(&g_ps_cav, 1u, 2u, 1u, 1u, e1, 1u);
+    psheaf_add_edge(&g_ps_cav, 2u, 0u, 1u, 1u, e2, 1u);
+
+    PsHwm1Frame32 req;
+    PsHwm1Frame64 resp;
+    ps_zero_bytes(&req, sizeof(req));
+    req.opcode = PS_OP_CAUSAL_GLUING;
+    req.field_mode = in_f.field_mode;
+    req.flags = 1u;
+    req.epoch = 1u;
+    req.payload_hash = in_f.sink_hash;
+    ps_hwm1_sign32(&req, bridge_key);
+    int rc = psheaf_compute_hwm1(&g_ps_cav, &req, &resp);
+    if (rc != PS_OK) return 4;
+    printf("{\"status\":\"VERIFIED_HWM1_PIPE\",\"inbound_mac_ok\":true,\"dim_h0\":%u,\"dim_h1\":%u,"
+           "\"gluing_verdict\":\"%s\",\"cocycle_mask\":\"0x%llx\",\"sink_hash\":\"0x%016llx\"}\n",
+           resp.dim_h0, resp.dim_h1,
+           (resp.dim_h1 == 0u) ? "CONSISTENT_GLOBAL_SCM" : "PARADOX_H1_OBSTRUCTION",
+           (unsigned long long)resp.cocycle_mask_lo,
+           (unsigned long long)resp.sink_hash);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *cmd = (argc > 1) ? argv[1] : "verify";
+    if (strcmp(cmd, "verify") == 0) {
+        if (argc > 2 && strcmp(argv[2], "--hwm1-stdin") == 0) {
+            return ps_cli_verify_hwm1_stdin();
+        }
+        psheaf_selftest(&g_ps_cav, &g_ps_rep);
+        printf("{\"status\":\"%s\",\"cavity_bytes\":%u,\"f2_errors\":%u,\"f65521_errors\":%u,"
+               "\"rewind_errors\":%u,\"pass_h_tamper\":\"%u/%u\",\"hwm1_tamper\":\"%u/%u\","
+               "\"mdl_nc_rejected\":\"%u/64\",\"vacuum_skipped\":%u,\"selftest_hash\":\"0x%08x\"}\n",
+               g_ps_rep.passed ? "PASS" : "FAIL",
+               g_ps_rep.cavity_bytes, g_ps_rep.f2_errors, g_ps_rep.f65521_errors,
+               g_ps_rep.rewind_errors,
+               g_ps_rep.pass_h_tamper_caught, g_ps_rep.pass_h_tamper_tested,
+               g_ps_rep.hwm1_tamper_caught, g_ps_rep.hwm1_tamper_tested,
+               g_ps_rep.mdl_nc_rejected, g_ps_rep.vacuum_skipped, g_ps_rep.selftest_hash);
+        return g_ps_rep.passed ? 0 : 1;
+    }
+    if (strcmp(cmd, "bench") == 0) {
+        uint32_t ops = 100000u;
+        uint32_t fmode = PS_FIELD_F2;
+        for (int i = 2; i < argc; ++i) {
+            if (strcmp(argv[i], "--ops") == 0 && i + 1 < argc) ops = (uint32_t)strtoul(argv[++i], NULL, 10);
+            else if (strcmp(argv[i], "--f65521") == 0) fmode = PS_FIELD_F65521;
+        }
+        uint32_t skips = 0u;
+        double t0 = ps_now_ms();
+        uint64_t sink = psheaf_bench_ops(&g_ps_cav, ops, fmode, &skips);
+        double dt = ps_now_ms() - t0;
+        double mops = (dt > 0.0) ? ((double)ops / (dt * 1000.0)) : 0.0;
+        long rss_kb = ps_vmhwm_kb();
+        printf("{\"mode\":\"%s\",\"ops\":%u,\"elapsed_ms\":%.3f,\"mops_s\":%.3f,"
+               "\"vacuum_skips\":%u,\"cavity_bytes\":%zu,\"peak_rss_kb\":%ld,\"sink\":\"0x%016llx\"}\n",
+               (fmode == PS_FIELD_F2) ? "F2_SWAR" : "F65521_BARRETT",
+               ops, dt, mops, skips, sizeof(PsCavity16K), rss_kb, (unsigned long long)sink);
+        return 0;
+    }
+    if (strcmp(cmd, "demo-paradox") == 0) {
+        uint32_t h1_before = psheaf_wasm_demo_triangle(0u);
+        uint64_t cocycle_before = g_ps_frame64.cocycle_mask_lo;
+        uint32_t h1_after = psheaf_wasm_demo_triangle(1u);
+        printf("{\"demo\":\"penrose_triangle_f2\",\"dim_h1_before\":%u,\"cocycle_mask\":\"0x%llx\","
+               "\"dim_h1_after_n2_repair\":%u,\"cavity_bytes\":%zu}\n",
+               h1_before, (unsigned long long)cocycle_before, h1_after, sizeof(PsCavity16K));
+        return 0;
+    }
+    fprintf(stderr, "Usage: psheaf [verify [--hwm1-stdin] | bench [--ops N] [--f65521] | demo-paradox]\n");
+    return 1;
+}
+#endif /* PSHEAF_NATIVE_MAIN */

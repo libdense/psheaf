@@ -1,0 +1,20 @@
+{
+  "name": "psheaf",
+  "version": "1.0.0",
+  "description": "Pure-Softspace Cellular Sheaf Cohomology (H^0, H^1) & Minimal N2 Paradox Repair in <= 16 KiB L1d RAM and freestanding 0-import wasm32-simd128",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "psheaf": "bin/psheaf.mjs"
+  },
+  "files": [
+    "bin/psheaf.mjs",
+    "wasm/psheaf.wasm",
+    "include/",
+    "src/",
+    "cuda/",
+    "lean/",
+    "README.md"
+  ],
+  "license": "Apache-2.0"
+}

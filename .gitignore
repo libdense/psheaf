@@ -1,0 +1,6 @@
+bin/psheaf
+bin/psheaf_gpu
+bin/psheaf_asan
+*.tmp
+__pycache__/
+*.pyc
