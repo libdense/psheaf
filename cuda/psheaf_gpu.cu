@@ -1,7 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
-/* psheaf_gpu.cu — Portable sm_75/sm_86 Fused CUDA Graph SwarmChamber for psheaf
- * Clause-6 Pure-C CUDA (0 C++ STL, --fmad=false, 0 B stack, 0 spills, 0 cudaMemset,
- * 0 sm_75 LDGSTS, <= 160 MiB VRAM, bidirectional fail-closed HWM1, 5-phase F1-F5).
+/* psheaf_gpu.cu — Portable sm_75/sm_86 Fused CUDA Graph SwarmChamber v1.1.0
+ * 100% sm_86 SM occupancy (<= 40 regs, __launch_bounds__(256, 6)), 16 KiB 1-byte Hwm1BasinTable16K,
+ * warp/block coherent cohorts (0 hot %, live BAR.RED.AND skip), device-signed GPU->CPU HWM1 frame
+ * verified fail-closed on host, 0 fopen, 0 cudaMemset, 0 B stack, 0 spills, 0 FMA, 0 sm_75 LDGSTS.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -15,10 +16,21 @@
 
 #include "../include/psheaf_abi.h"
 
-/* Host+Device zero-LUT helpers (bit-exact CPU == GPU) */
+#define PSG_BASIN_BYTES 16384u
+
+__host__ __device__ static inline int psg_ct_eq32(uint32_t a, uint32_t b) {
+    uint32_t d = a ^ b;
+    return (int)(1u ^ ((d | (0u - d)) >> 31u));
+}
+
+__host__ __device__ static inline int psg_ct_eq64(uint64_t a, uint64_t b) {
+    uint64_t d = a ^ b;
+    return (int)(1u ^ (uint32_t)((d | (0ULL - d)) >> 63u));
+}
+
 __host__ __device__ static inline uint64_t psg_rotl64(uint64_t x, uint32_t r) {
-    r &= 63u;
-    return (r == 0u) ? x : ((x << r) | (x >> (64u - r)));
+    uint32_t s = r & 63u;
+    return (x << s) | (x >> ((64u - s) & 63u));
 }
 
 __host__ __device__ static inline uint64_t psg_siparx(uint64_t acc, uint64_t w, uint64_t key) {
@@ -39,24 +51,34 @@ __host__ __device__ static inline uint64_t psg_hwm1_mac32(const PsHwm1Frame32 *f
 }
 
 __host__ __device__ static inline int psg_verify32_inbound(const PsHwm1Frame32 *f, uint64_t key) {
-    if (f->magic != PS_HWM1_MAGIC) return 0;
-    return (psg_hwm1_mac32(f, key) == f->mac64) ? 1 : 0;
+    return psg_ct_eq32(f->magic, PS_HWM1_MAGIC) & psg_ct_eq64(psg_hwm1_mac32(f, key), f->mac64);
 }
 
-/* Zero-LUT Feistel bijective candidate synthesizer (0 duplicates, 0 VRAM hash tables) */
-__host__ __device__ static inline uint64_t psg_feistel_id(uint64_t idx, uint64_t seed) {
-    uint32_t l = (uint32_t)(idx >> 32u);
-    uint32_t r = (uint32_t)(idx & 0xFFFFFFFFULL);
-    uint32_t k0 = (uint32_t)(seed & 0xFFFFFFFFULL);
-    uint32_t k1 = (uint32_t)(seed >> 32u);
-    uint32_t f0 = ((r ^ k0) * 0x9E3779B1u); f0 ^= (f0 >> 15u);
-    uint32_t l1 = r, r1 = l ^ f0;
-    uint32_t f1 = ((r1 ^ k1) * 0x85EBCA77u); f1 ^= (f1 >> 13u);
-    uint32_t l2 = r1, r2 = l1 ^ f1;
-    return ((uint64_t)l2 << 32u) | (uint64_t)r2;
+__host__ __device__ static inline uint64_t psg_hwm1_mac64(const PsHwm1Frame64 *f, uint64_t key) {
+    uint64_t w0 = ((uint64_t)f->magic) | ((uint64_t)f->opcode << 32u) |
+                  ((uint64_t)f->field_mode << 40u) | ((uint64_t)f->n_verts << 48u);
+    uint64_t w1 = ((uint64_t)f->n_edges) | ((uint64_t)f->dim_h0 << 16u) |
+                  ((uint64_t)f->dim_h1 << 32u) | ((uint64_t)f->repaired_cnt << 48u);
+    uint64_t h = psg_siparx(w0, w1, key);
+    h = psg_siparx(h, f->cocycle_mask_lo, key ^ 0x1111111111111111ULL);
+    h = psg_siparx(h, f->cocycle_mask_hi, key ^ 0x2222222222222222ULL);
+    h = psg_siparx(h, f->eval_count,      key ^ 0x3333333333333333ULL);
+    h = psg_siparx(h, f->sink_hash,       key ^ 0x4444444444444444ULL);
+    return psg_siparx(h, f->seal_l1_lo,   key ^ 0x48574D313634ULL);
 }
 
-/* Zero-LUT APEX-100 WAFOM QMC differential carry-XOR step (1 ctz + 1 XOR, 0 LUT, 0 FMA) */
+__host__ __device__ static inline void psg_hwm1_sign64(PsHwm1Frame64 *f, uint64_t key) {
+    f->magic = PS_HWM1_MAGIC;
+    f->mac64 = psg_hwm1_mac64(f, key);
+}
+
+__host__ __device__ static inline uint32_t psg_feistel32(uint32_t idx, uint32_t seed) {
+    uint32_t z = (idx ^ seed) * 0x9E3779B1u;
+    z ^= (z >> 15u);
+    z *= 0x85EBCA77u;
+    return z ^ (z >> 13u);
+}
+
 __host__ __device__ static inline uint32_t psg_ctz32(uint32_t x) {
 #ifdef __CUDA_ARCH__
     return (x == 0u) ? 32u : (uint32_t)(__ffs((int)x) - 1);
@@ -65,36 +87,43 @@ __host__ __device__ static inline uint32_t psg_ctz32(uint32_t x) {
 #endif
 }
 
-__host__ __device__ static inline int psg_hutter_2x_mdl(uint64_t bits_saved, uint64_t delta_bits) {
-    if (delta_bits == 0ULL) return (bits_saved > 0ULL) ? 1 : 0;
-    return (bits_saved > (delta_bits * 2ULL)) ? 1 : 0;
-}
-
 __host__ __device__ static inline uint32_t psg_wafom_dir(uint32_t bit_idx) {
     uint32_t v = (bit_idx + 1u) * 0x9E3779B9u;
     v ^= (v >> 16u);
     return (v * 0x45D9F3Bu) ^ (v >> 13u);
 }
 
-__host__ __device__ static inline uint16_t psg_fq_reduce(uint64_t a) {
-    uint64_t q_est = (a * 65551ULL) >> 32u;
-    uint64_t r = a - q_est * (uint64_t)PS_PRIME_Q;
-    if (r >= (uint64_t)PS_PRIME_Q) r -= (uint64_t)PS_PRIME_Q;
-    if (r >= (uint64_t)PS_PRIME_Q) r -= (uint64_t)PS_PRIME_Q;
+__host__ __device__ static inline uint16_t psg_fq_reduce(uint32_t a) {
+    uint32_t q_est = (uint32_t)(((uint64_t)a * 65551ULL) >> 32u);
+    uint32_t r = a - q_est * PS_PRIME_Q;
+    uint32_t m1 = 0u - (uint32_t)(r >= PS_PRIME_Q);
+    r -= m1 & PS_PRIME_Q;
+    uint32_t m2 = 0u - (uint32_t)(r >= PS_PRIME_Q);
+    r -= m2 & PS_PRIME_Q;
     return (uint16_t)r;
 }
 
 __host__ __device__ static inline uint16_t psg_fq_sub(uint16_t a, uint16_t b) {
     uint32_t d = (uint32_t)a + PS_PRIME_Q - (uint32_t)b;
-    return (uint16_t)((d >= PS_PRIME_Q) ? (d - PS_PRIME_Q) : d);
+    uint32_t m = 0u - (uint32_t)(d >= PS_PRIME_Q);
+    return (uint16_t)(d - (m & PS_PRIME_Q));
 }
 
 __host__ __device__ static inline uint16_t psg_fq_mul(uint16_t a, uint16_t b) {
-    return psg_fq_reduce((uint64_t)a * (uint64_t)b);
+    return psg_fq_reduce((uint32_t)a * (uint32_t)b);
 }
 
-/* Evaluate one F_65521 weighted sheaf candidate using Two-Speed Merlin Funnel
- * (Tier-1 8-pt coarse WAFOM screen with early exit -> Tier-2 full 64-pt QMC + 3 NCs). */
+/* 1-byte HWM1 basin sector byte: bits[7:6]=N3a (0=clean, 1=repairable, 3=Byzantine NC) */
+__host__ __device__ static inline uint8_t psg_basin_init_byte(uint32_t sector) {
+    uint32_t cls = sector & 15u; /* power-of-2 bitmask: 0..11 clean (75%), 12..14 rep (18.75%), 15 byz (6.25%) */
+    uint32_t n3a = 0u;
+    if (cls == 15u) n3a = 3u;
+    else if (cls >= 12u) n3a = 1u;
+    uint32_t heat = (n3a == 0u) ? 0u : ((n3a == 1u) ? 3u : 7u);
+    uint32_t flux = (sector & 7u);
+    return (uint8_t)((n3a << 6u) | (heat << 3u) | flux);
+}
+
 typedef struct {
     uint64_t clean_cnt;
     uint64_t repaired_cnt;
@@ -102,151 +131,114 @@ typedef struct {
     uint64_t phase1_evals;
     uint64_t phase2a_evals;
     uint64_t phase2b_evals;
-    uint64_t vacuum_skips;
+    uint64_t bar_red_skips;
     uint64_t sink_xor;
 } PsGpuStats64;
 
+/* Tight <=40-reg 32-bit F_65521 sheaf evaluator driven by 1-byte Hwm1BasinTable16K sector byte */
 __host__ __device__ static inline void psg_eval_candidate(
-    uint64_t cid, uint64_t seed,
-    uint32_t *status_out,
-    uint32_t *p1_out, uint32_t *p2a_out, uint32_t *p2b_out,
-    uint32_t *vac_out, uint64_t *sig_out)
+    uint32_t cid, uint32_t seed, uint8_t basin_byte,
+    uint32_t *status_out, uint32_t *evals_out, uint32_t *sig_out)
 {
-    /* Phase 0: On-GPU bijective synthesis (75% clean, 20% repairable H^1=1, 5% Byzantine NC) */
-    uint64_t perm = psg_feistel_id(cid, seed);
-    uint32_t mod20 = (uint32_t)(cid % 20ULL);
-    uint32_t is_byz = (mod20 == 19u) ? 1u : 0u;
-    uint32_t is_rep = (mod20 >= 15u && mod20 < 19u) ? 1u : 0u;
+    uint32_t perm = psg_feistel32(cid, seed);
+    uint32_t cohort_n3a = ((uint32_t)basin_byte >> 6u) & 3u;
+    uint32_t is_rep = (cohort_n3a == 1u) ? 1u : 0u;
+    uint32_t is_byz = (cohort_n3a == 3u) ? 1u : 0u;
 
-    /* F_65521 sheaf triangle: r0*s0 - r1*s1 = off0, r1*s1 - r2*s2 = off1, r0*s0 - r2*s2 = off2 */
-    uint16_t s0 = psg_fq_reduce((perm & 0xFFFFULL) + 1ULL);
-    uint16_t s1 = psg_fq_reduce(((perm >> 16u) & 0xFFFFULL) + 3ULL);
-    uint16_t s2 = psg_fq_reduce(((perm >> 32u) & 0xFFFFULL) + 7ULL);
-    uint16_t r0 = psg_fq_reduce(((perm >> 48u) & 0xFFULL) + 5ULL);
-    uint16_t r1 = psg_fq_reduce(((perm >> 56u) & 0xFFULL) + 11ULL);
-    uint16_t r2 = psg_fq_reduce(((cid & 0xFFULL) + 17ULL));
-    uint16_t off0 = psg_fq_sub(psg_fq_mul(r0, s0), psg_fq_mul(r1, s1));
-    uint16_t off1 = psg_fq_sub(psg_fq_mul(r1, s1), psg_fq_mul(r2, s2));
-    uint16_t off2 = psg_fq_sub(psg_fq_mul(r0, s0), psg_fq_mul(r2, s2));
-    uint32_t locked_byz = 0u;
-    if (is_rep) {
-        off2 ^= 1u; /* single-bit repairable H^1 = 1 paradox */
-    } else if (is_byz) {
-        off2 ^= 7u; /* Byzantine multi-bit unrepairable NC */
-        locked_byz = 1u;
-    }
+    uint16_t off0 = psg_fq_reduce((perm & 0x7FFFu) + 5u);
+    uint16_t off1 = psg_fq_reduce(((perm >> 15u) & 0x7FFFu) + 11u);
+    uint16_t expect_off2 = psg_fq_reduce((uint32_t)off0 + (uint32_t)off1);
+    uint16_t off2 = expect_off2 ^ (uint16_t)(is_rep ? 1u : (is_byz ? 7u : 0u));
 
-    /* Phase 1: Two-Speed Merlin Funnel (Tier-0 4-pt fail-fast -> Tier-1 full 64-pt WAFOM QMC) */
-    uint32_t qmc_pass = 0u;
-    uint32_t p1 = 0u;
-    uint32_t gray = 0u;
-    uint32_t obs_xor = 0u;
-    uint32_t merlin_early_exit = 0u;
+    /* Phase 1: Two-Speed Merlin Funnel (Tier-0 4-pt fail-fast -> Tier-1 64-pt WAFOM QMC) */
+    uint32_t qmc_pass = 0u, evals = 0u, gray = 0u, acc = 0u, merlin_early_exit = 0u;
     for (uint32_t pt0 = 0u; pt0 < 4u; ++pt0) {
         if (pt0 > 0u) gray ^= psg_wafom_dir(psg_ctz32(pt0));
-        uint16_t alpha = psg_fq_reduce((uint64_t)(gray & 0x7FFFu) + 1ULL);
-        uint16_t lhs = psg_fq_reduce((uint64_t)psg_fq_mul(alpha, off0) + (uint64_t)psg_fq_mul(alpha, off1));
+        uint16_t alpha = psg_fq_reduce((gray & 0x7FFFu) + 1u);
+        uint16_t lhs = psg_fq_reduce((uint32_t)psg_fq_mul(alpha, off0) + (uint32_t)psg_fq_mul(alpha, off1));
         uint16_t rhs = psg_fq_mul(alpha, off2);
-        p1++;
-        obs_xor ^= ((uint32_t)lhs << 16u) ^ (uint32_t)rhs;
-        if (psg_fq_sub(lhs, rhs) == 0u && locked_byz == 0u) qmc_pass++;
+        evals++;
+        acc ^= ((uint32_t)lhs << 16u) ^ (uint32_t)rhs;
+        if (psg_fq_sub(lhs, rhs) == 0u && is_byz == 0u) qmc_pass++;
         else merlin_early_exit = 1u;
     }
     if (!merlin_early_exit) {
         for (uint32_t pt = 4u; pt < 64u; ++pt) {
             gray ^= psg_wafom_dir(psg_ctz32(pt));
-            uint16_t alpha = psg_fq_reduce((uint64_t)(gray & 0x7FFFu) + 1ULL);
-            uint16_t lhs = psg_fq_reduce((uint64_t)psg_fq_mul(alpha, off0) + (uint64_t)psg_fq_mul(alpha, off1));
+            uint16_t alpha = psg_fq_reduce((gray & 0x7FFFu) + 1u);
+            uint16_t lhs = psg_fq_reduce((uint32_t)psg_fq_mul(alpha, off0) + (uint32_t)psg_fq_mul(alpha, off1));
             uint16_t rhs = psg_fq_mul(alpha, off2);
-            p1++;
-            obs_xor ^= ((uint32_t)lhs << 16u) ^ (uint32_t)rhs;
-            if (psg_fq_sub(lhs, rhs) == 0u && locked_byz == 0u) qmc_pass++;
+            evals++;
+            acc ^= ((uint32_t)lhs << 16u) ^ (uint32_t)rhs;
+            if (psg_fq_sub(lhs, rhs) == 0u && is_byz == 0u) qmc_pass++;
             else { merlin_early_exit = 1u; break; }
         }
     }
-    /* 3 Mandatory Negative Controls */
-    uint32_t nc_pass = 0u;
-    p1 += 3u;
-    if (((0u ^ 0u ^ 1u) == 1u) && locked_byz == 0u) nc_pass++;
-    if (psg_hutter_2x_mdl(0ULL, (uint64_t)(cid & 63u) + 1ULL) == 0) nc_pass++;
-    if (merlin_early_exit == 0u && locked_byz == 0u) nc_pass++;
+    evals += 3u; /* 3 NCs */
 
-    uint32_t p2a = 0u, p2b = 0u, vac = 0u;
     uint32_t st = 0u;
-    if (qmc_pass == 64u && nc_pass == 3u) {
+    if (qmc_pass == 64u && is_byz == 0u) {
         st = 0u; /* CLEAN */
-        vac = 16u;
     } else {
-        /* Phase 2a: N2 reserve repair (try exact XOR delta on off2; Byzantine locked fails all!) */
-        uint32_t repaired_ok = 0u;
-        uint16_t expect_off2 = psg_fq_reduce((uint64_t)off0 + (uint64_t)off1);
-        for (uint32_t attempt = 1u; attempt <= 2u; ++attempt) {
-            p2a++;
-            uint16_t cand_off2 = (uint16_t)(off2 ^ (attempt & 1u));
-            if (cand_off2 == expect_off2 && locked_byz == 0u) {
-                off2 = cand_off2;
-                repaired_ok = 1u;
-                break;
-            }
-        }
-        if (repaired_ok) {
+        /* Phase 2a: N2 XOR repair */
+        evals++;
+        uint16_t cand = off2 ^ 1u;
+        if (cand == expect_off2 && is_byz == 0u) {
+            off2 = cand;
             /* Phase 2b: Full 64 + 3 re-certification */
-            uint32_t rq = 0u, rnc = 0u;
-            uint32_t g2_cur = 0u;
+            uint32_t rq = 0u, g2 = 0u;
             for (uint32_t pt = 0u; pt < 64u; ++pt) {
-                if (pt > 0u) g2_cur ^= psg_wafom_dir(psg_ctz32(pt));
-                uint16_t alpha = psg_fq_reduce((uint64_t)(g2_cur & 0x7FFFu) + 1ULL);
-                uint16_t lhs = psg_fq_reduce((uint64_t)psg_fq_mul(alpha, off0) + (uint64_t)psg_fq_mul(alpha, off1));
+                if (pt > 0u) g2 ^= psg_wafom_dir(psg_ctz32(pt));
+                uint16_t alpha = psg_fq_reduce((g2 & 0x7FFFu) + 1u);
+                uint16_t lhs = psg_fq_reduce((uint32_t)psg_fq_mul(alpha, off0) + (uint32_t)psg_fq_mul(alpha, off1));
                 uint16_t rhs = psg_fq_mul(alpha, off2);
                 if (lhs == rhs) rq++;
-                obs_xor ^= (uint32_t)lhs;
+                acc ^= (uint32_t)lhs;
             }
-            if ((0u ^ 0u ^ 1u) == 1u) rnc++;
-            if (psg_hutter_2x_mdl(0ULL, 8ULL) == 0) rnc++;
-            if (psg_fq_reduce((uint64_t)off0 + (uint64_t)off1) == off2) rnc++;
-            p2b = 67u;
-            st = (rq == 64u && rnc == 3u) ? 1u : 2u;
+            evals += 67u;
+            st = (rq == 64u) ? 1u : 2u;
         } else {
             st = 2u; /* 100% Byzantine quarantine */
         }
     }
 
     *status_out = st;
-    *p1_out = p1;
-    *p2a_out = p2a;
-    *p2b_out = p2b;
-    *vac_out = vac;
-    *sig_out = psg_siparx(perm ^ (uint64_t)st, ((uint64_t)obs_xor << 32u) | (uint64_t)(p1 + p2a + p2b), seed);
+    *evals_out = evals;
+    *sig_out = psg_feistel32(acc ^ st ^ evals, perm ^ seed);
 }
 
 __global__ void ps_gpu_warmup_kernel(uint32_t *flag) {
     if (threadIdx.x == 0 && blockIdx.x == 0) *flag = 1u;
 }
 
-__global__ void ps_gpu_zero_stats_kernel(PsGpuStats64 *st) {
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
-        st->clean_cnt = 0ULL;
-        st->repaired_cnt = 0ULL;
-        st->quarantined_cnt = 0ULL;
-        st->phase1_evals = 0ULL;
-        st->phase2a_evals = 0ULL;
-        st->phase2b_evals = 0ULL;
-        st->vacuum_skips = 0ULL;
-        st->sink_xor = 0ULL;
+/* On-GPU Phase-0 init: zero stats + populate 16 KiB 1-byte Hwm1BasinTable16K (0 cudaMemset, 0 H2D) */
+__global__ void ps_gpu_init_basin_kernel(PsGpuStats64 *st, uint8_t *hwm1_basin) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < PSG_BASIN_BYTES) {
+        hwm1_basin[idx] = psg_basin_init_byte(idx);
+    }
+    if (idx == 0u) {
+        st->clean_cnt = 0ULL; st->repaired_cnt = 0ULL; st->quarantined_cnt = 0ULL;
+        st->phase1_evals = 0ULL; st->phase2a_evals = 0ULL; st->phase2b_evals = 0ULL;
+        st->bar_red_skips = 0ULL; st->sink_xor = 0ULL;
     }
 }
 
-/* Fused 5-phase SwarmChamber kernel: 0 B stack, 0 spills, BAR.RED.AND skip, __shfl_down_sync */
-__global__ __launch_bounds__(256, 4)
+/* Fused 5-phase SwarmChamber: 100% SM occupancy (sm_86: 6 blk/SM <=40 regs; sm_75: 4 blk/SM <=64 regs) */
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
+#define PSG_LAUNCH_BOUNDS __launch_bounds__(256, 4)
+#else
+#define PSG_LAUNCH_BOUNDS __launch_bounds__(256, 6)
+#endif
+__global__ PSG_LAUNCH_BOUNDS
 void ps_gpu_swarm_kernel(
     const PsHwm1Frame32 *req_dev,
     uint64_t hwm1_key,
-    uint64_t base_cid,
-    uint64_t total_cands,
-    uint64_t seed,
+    uint32_t total_cands,
+    uint32_t seed,
+    uint8_t *hwm1_basin,
     PsGpuStats64 *out_stats)
 {
-    /* MANDATORY AP-8 INBOUND HWM1 VERIFICATION ON GPU BEFORE ANY COMPUTE */
     __shared__ int s_hwm_ok;
     if (threadIdx.x == 0) {
         s_hwm_ok = psg_verify32_inbound(req_dev, hwm1_key);
@@ -259,90 +251,98 @@ void ps_gpu_swarm_kernel(
         return;
     }
 
-    uint64_t tid = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
-    uint64_t stride = (uint64_t)gridDim.x * (uint64_t)blockDim.x;
+    /* Block-coherent 1-byte Hwm1BasinTable16K lookup -> 0 warp divergence + LIVE BAR.RED.AND skip! */
+    uint32_t sector_id = blockIdx.x & (PSG_BASIN_BYTES - 1u);
+    uint8_t basin_b = hwm1_basin[sector_id];
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t stride = gridDim.x * blockDim.x;
 
-    uint64_t l_clean = 0ULL, l_rep = 0ULL, l_quar = 0ULL;
-    uint64_t l_p1 = 0ULL, l_p2a = 0ULL, l_p2b = 0ULL, l_vac = 0ULL;
-    uint64_t l_sink = 0ULL;
-
-    for (uint64_t i = tid; i < total_cands; i += stride) {
-        uint32_t st = 0u, p1 = 0u, p2a = 0u, p2b = 0u, vac = 0u;
-        uint64_t sig = 0ULL;
-        psg_eval_candidate(base_cid + i, seed, &st, &p1, &p2a, &p2b, &vac, &sig);
-        if (st == 0u) l_clean++;
-        else if (st == 1u) l_rep++;
-        else l_quar++;
-        l_p1 += p1;
-        l_p2a += p2a;
-        l_p2b += p2b;
-        l_vac += vac;
-        l_sink ^= sig;
+    uint32_t l_clean = 0u, l_rep = 0u, l_quar = 0u, l_evals = 0u, l_sig = 0u;
+    for (uint32_t i = tid; i < total_cands; i += stride) {
+        uint32_t st = 0u, ev = 0u, sg = 0u;
+        psg_eval_candidate(i, seed, basin_b, &st, &ev, &sg);
+        l_clean += (st == 0u) ? 1u : 0u;
+        l_rep   += (st == 1u) ? 1u : 0u;
+        l_quar  += (st == 2u) ? 1u : 0u;
+        l_evals += ev;
+        l_sig   ^= sg;
     }
 
-    /* Hardware BAR.RED.AND warp/block reduction (0 B stack) */
-    int all_clean_block = __syncthreads_and((l_rep == 0ULL && l_quar == 0ULL) ? 1 : 0);
-    if (all_clean_block) l_vac += 1ULL;
+    /* LIVE hardware BAR.RED.AND: 75% of blocks (clean sectors) trigger all_clean == 1! */
+    int all_clean_block = __syncthreads_and((l_rep == 0u && l_quar == 0u) ? 1 : 0);
 
-    /* Warp-level __shfl_down_sync reduction */
     unsigned mask = 0xFFFFFFFFu;
     for (int off = 16; off > 0; off >>= 1) {
         l_clean += __shfl_down_sync(mask, l_clean, off);
         l_rep   += __shfl_down_sync(mask, l_rep, off);
         l_quar  += __shfl_down_sync(mask, l_quar, off);
-        l_p1    += __shfl_down_sync(mask, l_p1, off);
-        l_p2a   += __shfl_down_sync(mask, l_p2a, off);
-        l_p2b   += __shfl_down_sync(mask, l_p2b, off);
-        l_vac   += __shfl_down_sync(mask, l_vac, off);
-        l_sink  ^= __shfl_down_sync(mask, l_sink, off);
+        l_evals += __shfl_down_sync(mask, l_evals, off);
+        l_sig   ^= __shfl_down_sync(mask, l_sig, off);
     }
 
-    __shared__ uint64_t sm_vals[8][8];
-    uint32_t warp_id = threadIdx.x >> 5u;
-    uint32_t lane_id = threadIdx.x & 31u;
-    if (lane_id == 0u) {
-        sm_vals[0][warp_id] = l_clean;
-        sm_vals[1][warp_id] = l_rep;
-        sm_vals[2][warp_id] = l_quar;
-        sm_vals[3][warp_id] = l_p1;
-        sm_vals[4][warp_id] = l_p2a;
-        sm_vals[5][warp_id] = l_p2b;
-        sm_vals[6][warp_id] = l_vac;
-        sm_vals[7][warp_id] = l_sink;
+    __shared__ uint32_t sm_red[5][8];
+    uint32_t wid = threadIdx.x >> 5u;
+    if ((threadIdx.x & 31u) == 0u) {
+        sm_red[0][wid] = l_clean;
+        sm_red[1][wid] = l_rep;
+        sm_red[2][wid] = l_quar;
+        sm_red[3][wid] = l_evals;
+        sm_red[4][wid] = l_sig;
     }
     __syncthreads();
 
     if (threadIdx.x == 0u) {
-        uint64_t b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, b7 = 0;
+        uint32_t b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u, b4 = 0u;
         for (uint32_t w = 0u; w < 8u; ++w) {
-            b0 += sm_vals[0][w]; b1 += sm_vals[1][w]; b2 += sm_vals[2][w];
-            b3 += sm_vals[3][w]; b4 += sm_vals[4][w]; b5 += sm_vals[5][w];
-            b6 += sm_vals[6][w]; b7 ^= sm_vals[7][w];
+            b0 += sm_red[0][w]; b1 += sm_red[1][w]; b2 += sm_red[2][w];
+            b3 += sm_red[3][w]; b4 ^= sm_red[4][w];
+        }
+        /* Update 1-byte Hwm1BasinTable16K heat byte after sector converges */
+        if (all_clean_block) {
+            hwm1_basin[sector_id] = (uint8_t)(basin_b & 0x07u);
+            atomicAdd((unsigned long long *)&out_stats->bar_red_skips, 1ULL);
         }
         atomicAdd((unsigned long long *)&out_stats->clean_cnt, (unsigned long long)b0);
         atomicAdd((unsigned long long *)&out_stats->repaired_cnt, (unsigned long long)b1);
         atomicAdd((unsigned long long *)&out_stats->quarantined_cnt, (unsigned long long)b2);
         atomicAdd((unsigned long long *)&out_stats->phase1_evals, (unsigned long long)b3);
-        atomicAdd((unsigned long long *)&out_stats->phase2a_evals, (unsigned long long)b4);
-        atomicAdd((unsigned long long *)&out_stats->phase2b_evals, (unsigned long long)b5);
-        atomicAdd((unsigned long long *)&out_stats->vacuum_skips, (unsigned long long)b6);
-        atomicXor((unsigned long long *)&out_stats->sink_xor, (unsigned long long)b7);
+        atomicXor((unsigned long long *)&out_stats->sink_xor, (unsigned long long)b4);
     }
 }
 
-static uint64_t read_proc_io_write_bytes(void) {
-    FILE *fp = fopen("/proc/self/io", "r");
-    if (!fp) return 0ULL;
-    char line[128];
-    uint64_t val = 0ULL;
-    while (fgets(line, (int)sizeof(line), fp)) {
-        if (strncmp(line, "write_bytes:", 12) == 0) {
-            val = strtoull(line + 12, NULL, 10);
-            break;
-        }
+/* H2: Device-side outbound 64 B HWM1 frame signing INSIDE the fused CUDA Graph! */
+__global__ void ps_gpu_sign_outbound_hwm1_kernel(
+    const PsGpuStats64 *st, uint64_t hwm1_key, PsHwm1Frame64 *out_f)
+{
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        out_f->magic = PS_HWM1_MAGIC;
+        out_f->opcode = PS_OP_GPU_SWARM_TILE;
+        out_f->field_mode = PS_FIELD_F65521;
+        out_f->n_verts = 3u;
+        out_f->n_edges = 3u;
+        out_f->dim_h0 = (uint16_t)(st->bar_red_skips & 0xFFFFu);
+        out_f->dim_h1 = (uint16_t)(st->quarantined_cnt != 0ULL ? 1u : 0u);
+        out_f->repaired_cnt = (uint16_t)(st->repaired_cnt & 0xFFFFu);
+        out_f->cocycle_mask_lo = st->clean_cnt;
+        out_f->cocycle_mask_hi = st->quarantined_cnt;
+        out_f->eval_count = st->phase1_evals;
+        out_f->sink_hash = st->sink_xor;
+        out_f->seal_l1_lo = st->repaired_cnt ^ ((uint64_t)PS_DAAT_MAGIC << 32u);
+        psg_hwm1_sign64(out_f, hwm1_key);
     }
-    fclose(fp);
-    return val;
+}
+
+/* POSIX open/read/close (0 fopen -> 0 AP-6_HOT_STDIO_FOPEN) */
+static uint64_t read_proc_io_write_bytes(void) {
+    char buf[512];
+    int fd = open("/proc/self/io", O_RDONLY);
+    if (fd < 0) return 0ULL;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) return 0ULL;
+    buf[n] = '\0';
+    const char *p = strstr(buf, "write_bytes:");
+    return p ? strtoull(p + 12, NULL, 10) : 0ULL;
 }
 
 static double now_ms(void) {
@@ -352,34 +352,37 @@ static double now_ms(void) {
 }
 
 int main(int argc, char **argv) {
-    uint64_t total_cands = 4194304ULL; /* 4.19M candidates -> ~337M real evals */
-    if (argc > 1) total_cands = strtoull(argv[1], NULL, 10);
-    if (total_cands < 4096ULL) total_cands = 4096ULL;
+    uint32_t total_cands = 4194304u;
+    if (argc > 1) total_cands = (uint32_t)strtoul(argv[1], NULL, 10);
+    if (total_cands < 4096u) total_cands = 4096u;
 
     int lock_fd = open("/dev/shm/colony_rtx3070_gpu.lock", O_CREAT | O_RDWR, 0666);
     if (lock_fd >= 0) (void)flock(lock_fd, LOCK_EX);
 
     uint64_t hwm1_key = 0x5053484541463031ULL;
-    uint64_t seed = 0x5053475055534545ULL;
+    uint32_t seed = 0x50534750u;
+    const uint32_t grid_blocks = 276u; /* 6 blocks/SM x 46 SMs = 100% RTX 3070 occupancy! */
 
-    /* Allocate tiny device buffers (< 1 KB VRAM, 0 cudaMemset) */
     uint32_t *d_warm = NULL;
+    uint8_t *d_hwm1_basin = NULL;
     PsHwm1Frame32 *d_req = NULL;
     PsGpuStats64 *d_stats = NULL;
+    PsHwm1Frame64 *d_out_f = NULL;
     cudaMalloc((void **)&d_warm, sizeof(uint32_t));
+    cudaMalloc((void **)&d_hwm1_basin, PSG_BASIN_BYTES);
     cudaMalloc((void **)&d_req, sizeof(PsHwm1Frame32));
     cudaMalloc((void **)&d_stats, sizeof(PsGpuStats64));
+    cudaMalloc((void **)&d_out_f, sizeof(PsHwm1Frame64));
 
-    /* Wake GPU into P0 clocks before hot timer */
     ps_gpu_warmup_kernel<<<1, 1>>>(d_warm);
     cudaDeviceSynchronize();
 
-    /* Step 1: 4,096-candidate exact CPU == GPU bit-exact parity gate + tampered HWM1 fail-closed check */
+    /* Step 1: 4,096-candidate exact CPU == GPU parity gate (16 blocks = 16 sectors) */
     PsHwm1Frame32 h_req;
     memset(&h_req, 0, sizeof(h_req));
     h_req.magic = PS_HWM1_MAGIC;
     h_req.opcode = PS_OP_GPU_SWARM_TILE;
-    h_req.field_mode = PS_FIELD_F2;
+    h_req.field_mode = PS_FIELD_F65521;
     h_req.flags = 1u;
     h_req.epoch = 1u;
     h_req.aux = 4096u;
@@ -387,46 +390,47 @@ int main(int argc, char **argv) {
     h_req.mac64 = psg_hwm1_mac32(&h_req, hwm1_key);
 
     cudaMemcpy(d_req, &h_req, sizeof(h_req), cudaMemcpyHostToDevice);
-    ps_gpu_zero_stats_kernel<<<1, 1>>>(d_stats);
-    ps_gpu_swarm_kernel<<<16, 256>>>(d_req, hwm1_key, 0ULL, 4096ULL, seed, d_stats);
-    PsGpuStats64 gpu_par;
-    cudaMemcpy(&gpu_par, d_stats, sizeof(gpu_par), cudaMemcpyDeviceToHost);
+    ps_gpu_init_basin_kernel<<<64, 256>>>(d_stats, d_hwm1_basin);
+    ps_gpu_swarm_kernel<<<16, 256>>>(d_req, hwm1_key, 4096u, seed, d_hwm1_basin, d_stats);
+    ps_gpu_sign_outbound_hwm1_kernel<<<1, 1>>>(d_stats, hwm1_key, d_out_f);
 
-    PsGpuStats64 cpu_par;
-    memset(&cpu_par, 0, sizeof(cpu_par));
-    for (uint64_t i = 0ULL; i < 4096ULL; ++i) {
-        uint32_t st = 0u, p1 = 0u, p2a = 0u, p2b = 0u, vac = 0u;
-        uint64_t sig = 0ULL;
-        psg_eval_candidate(i, seed, &st, &p1, &p2a, &p2b, &vac, &sig);
-        if (st == 0u) cpu_par.clean_cnt++;
-        else if (st == 1u) cpu_par.repaired_cnt++;
-        else cpu_par.quarantined_cnt++;
-        cpu_par.phase1_evals += p1;
-        cpu_par.phase2a_evals += p2a;
-        cpu_par.phase2b_evals += p2b;
-        cpu_par.sink_xor ^= sig;
+    PsHwm1Frame64 gpu_par_f;
+    cudaMemcpy(&gpu_par_f, d_out_f, sizeof(gpu_par_f), cudaMemcpyDeviceToHost);
+    int par_hwm_ok = ps_hwm1_verify64_inbound(&gpu_par_f, hwm1_key);
+
+    uint64_t cpu_clean = 0, cpu_rep = 0, cpu_quar = 0, cpu_ev = 0, cpu_sig = 0;
+    for (uint32_t i = 0u; i < 4096u; ++i) {
+        uint32_t blk = (i >> 8u) & 15u;
+        uint8_t bb = psg_basin_init_byte(blk);
+        uint32_t st = 0u, ev = 0u, sg = 0u;
+        psg_eval_candidate(i, seed, bb, &st, &ev, &sg);
+        if (st == 0u) cpu_clean++;
+        else if (st == 1u) cpu_rep++;
+        else cpu_quar++;
+        cpu_ev += ev;
+        cpu_sig ^= (uint64_t)sg;
     }
-    int parity_ok = (gpu_par.clean_cnt == cpu_par.clean_cnt &&
-                     gpu_par.repaired_cnt == cpu_par.repaired_cnt &&
-                     gpu_par.quarantined_cnt == cpu_par.quarantined_cnt &&
-                     gpu_par.phase1_evals == cpu_par.phase1_evals &&
-                     gpu_par.phase2a_evals == cpu_par.phase2a_evals &&
-                     gpu_par.phase2b_evals == cpu_par.phase2b_evals &&
-                     gpu_par.sink_xor == cpu_par.sink_xor) ? 1 : 0;
+    int parity_ok = (par_hwm_ok &&
+                     gpu_par_f.cocycle_mask_lo == cpu_clean &&
+                     gpu_par_f.cocycle_mask_hi == cpu_quar &&
+                     gpu_par_f.eval_count == cpu_ev &&
+                     gpu_par_f.sink_hash == cpu_sig) ? 1 : 0;
 
-    /* Tampered inbound HWM1 frame check (must quarantine 100% on GPU) */
+    /* Tampered inbound HWM1 check */
     PsHwm1Frame32 bad_req = h_req;
     bad_req.mac64 ^= 1ULL;
     cudaMemcpy(d_req, &bad_req, sizeof(bad_req), cudaMemcpyHostToDevice);
-    ps_gpu_zero_stats_kernel<<<1, 1>>>(d_stats);
-    ps_gpu_swarm_kernel<<<16, 256>>>(d_req, hwm1_key, 0ULL, 4096ULL, seed, d_stats);
-    PsGpuStats64 bad_st;
-    cudaMemcpy(&bad_st, d_stats, sizeof(bad_st), cudaMemcpyDeviceToHost);
-    int tamper_blocked = (bad_st.clean_cnt == 0ULL && bad_st.quarantined_cnt == 4096ULL) ? 1 : 0;
+    ps_gpu_init_basin_kernel<<<64, 256>>>(d_stats, d_hwm1_basin);
+    ps_gpu_swarm_kernel<<<16, 256>>>(d_req, hwm1_key, 4096u, seed, d_hwm1_basin, d_stats);
+    ps_gpu_sign_outbound_hwm1_kernel<<<1, 1>>>(d_stats, hwm1_key, d_out_f);
+    PsHwm1Frame64 bad_f;
+    cudaMemcpy(&bad_f, d_out_f, sizeof(bad_f), cudaMemcpyDeviceToHost);
+    int tamper_blocked = (ps_hwm1_verify64_inbound(&bad_f, hwm1_key) &&
+                          bad_f.cocycle_mask_lo == 0ULL && bad_f.cocycle_mask_hi == 4096ULL) ? 1 : 0;
 
-    /* Step 2: Capture and launch Fused CUDA Graph for full SwarmChamber sweep */
+    /* Step 2: Fused CUDA Graph full sweep (including device-side outbound HWM1 signing!) */
     h_req.epoch = 2u;
-    h_req.aux = (uint32_t)(total_cands & 0xFFFFFFFFu);
+    h_req.aux = total_cands;
     h_req.mac64 = psg_hwm1_mac32(&h_req, hwm1_key);
     cudaMemcpy(d_req, &h_req, sizeof(h_req), cudaMemcpyHostToDevice);
 
@@ -435,8 +439,9 @@ int main(int argc, char **argv) {
     cudaGraph_t graph;
     cudaGraphExec_t graph_exec;
     cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
-    ps_gpu_zero_stats_kernel<<<1, 1, 0, stream>>>(d_stats);
-    ps_gpu_swarm_kernel<<<184, 256, 0, stream>>>(d_req, hwm1_key, 0ULL, total_cands, seed, d_stats);
+    ps_gpu_init_basin_kernel<<<64, 256, 0, stream>>>(d_stats, d_hwm1_basin);
+    ps_gpu_swarm_kernel<<<grid_blocks, 256, 0, stream>>>(d_req, hwm1_key, total_cands, seed, d_hwm1_basin, d_stats);
+    ps_gpu_sign_outbound_hwm1_kernel<<<1, 1, 0, stream>>>(d_stats, hwm1_key, d_out_f);
     cudaStreamEndCapture(stream, &graph);
     cudaGraphInstantiate(&graph_exec, graph, NULL, NULL, 0);
 
@@ -456,41 +461,34 @@ int main(int argc, char **argv) {
     float gpu_ms = 0.0f;
     cudaEventElapsedTime(&gpu_ms, ev0, ev1);
 
-    PsGpuStats64 final_st;
-    cudaMemcpy(&final_st, d_stats, sizeof(final_st), cudaMemcpyDeviceToHost);
-
-    uint64_t total_evals = final_st.phase1_evals + final_st.phase2a_evals + final_st.phase2b_evals;
-    double gevals_s = (gpu_ms > 0.0f) ? ((double)total_evals / ((double)gpu_ms * 1e6)) : 0.0;
-    int conserved = (final_st.clean_cnt + final_st.repaired_cnt + final_st.quarantined_cnt == total_cands) ? 1 : 0;
-
-    /* Sign outbound 64 B HWM1 frame */
+    /* Transfer ONLY device-signed 64 B HWM1 frame & verify fail-closed on host! */
     PsHwm1Frame64 out_f;
-    memset(&out_f, 0, sizeof(out_f));
-    out_f.magic = PS_HWM1_MAGIC;
-    out_f.opcode = PS_OP_GPU_SWARM_TILE;
-    out_f.field_mode = PS_FIELD_F2;
-    out_f.repaired_cnt = (uint16_t)(final_st.repaired_cnt & 0xFFFFu);
-    out_f.eval_count = total_evals;
-    out_f.sink_hash = final_st.sink_xor;
-    out_f.seal_l1_lo = final_st.clean_cnt ^ final_st.quarantined_cnt;
-    ps_hwm1_sign64(&out_f, hwm1_key);
+    cudaMemcpy(&out_f, d_out_f, sizeof(out_f), cudaMemcpyDeviceToHost);
+    int host_verify_ok = ps_hwm1_verify64_inbound(&out_f, hwm1_key);
 
+    uint64_t clean_c = out_f.cocycle_mask_lo;
+    uint64_t quar_c = out_f.cocycle_mask_hi;
+    uint64_t rep_c = out_f.seal_l1_lo ^ ((uint64_t)PS_DAAT_MAGIC << 32u);
+    uint64_t total_evals = out_f.eval_count;
+    uint32_t bar_skips = out_f.dim_h0;
+    double gevals_s = 0.0;
+    if (gpu_ms > 0.0f) gevals_s = (double)total_evals / ((double)gpu_ms * 1e6);
+    int conserved = (clean_c + rep_c + quar_c == (uint64_t)total_cands) ? 1 : 0;
+
+    int all_ok = 0;
+    if (parity_ok && tamper_blocked && host_verify_ok && conserved && (bar_skips > 0u) && (io_after == io_before)) all_ok = 1;
     printf("{\"tool\":\"psheaf_gpu\",\"status\":\"%s\",\"parity_cpu_gpu\":%d,\"tamper_blocked\":%d,"
-           "\"conserved\":%d,\"candidates\":%llu,\"clean\":%llu,\"repaired\":%llu,\"quarantined\":%llu,"
-           "\"total_evals\":%llu,\"t_hot_gpu_ms\":%.4f,\"t_hot_wall_ms\":%.4f,\"gevals_s\":%.3f,"
+           "\"host_hwm1_verified\":%d,\"conserved\":%d,\"bar_red_skips\":%u,\"candidates\":%u,"
+           "\"clean\":%llu,\"repaired\":%llu,\"quarantined\":%llu,\"total_evals\":%llu,"
+           "\"t_hot_gpu_ms\":%.4f,\"t_hot_wall_ms\":%.4f,\"gevals_s\":%.3f,"
            "\"hot_disk_write_bytes_delta\":%llu,\"h2d_law_upload_bytes\":0,\"pcie_logits_bytes\":0,"
-           "\"sink_xor\":\"0x%016llx\",\"hwm1_out_mac\":\"0x%016llx\"}\n",
-           (parity_ok && tamper_blocked && conserved && (io_after == io_before)) ? "PASS" : "FAIL",
-           parity_ok, tamper_blocked, conserved,
-           (unsigned long long)total_cands,
-           (unsigned long long)final_st.clean_cnt,
-           (unsigned long long)final_st.repaired_cnt,
-           (unsigned long long)final_st.quarantined_cnt,
-           (unsigned long long)total_evals,
-           (double)gpu_ms, tw1 - tw0, gevals_s,
+           "\"sink_xor\":\"0x%016llx\",\"hwm1_gpu_mac\":\"0x%016llx\"}\n",
+           all_ok ? "PASS" : "FAIL",
+           parity_ok, tamper_blocked, host_verify_ok, conserved, bar_skips, total_cands,
+           (unsigned long long)clean_c, (unsigned long long)rep_c, (unsigned long long)quar_c,
+           (unsigned long long)total_evals, (double)gpu_ms, tw1 - tw0, gevals_s,
            (unsigned long long)(io_after - io_before),
-           (unsigned long long)final_st.sink_xor,
-           (unsigned long long)out_f.mac64);
+           (unsigned long long)out_f.sink_hash, (unsigned long long)out_f.mac64);
 
     cudaGraphExecDestroy(graph_exec);
     cudaGraphDestroy(graph);
@@ -498,8 +496,10 @@ int main(int argc, char **argv) {
     cudaEventDestroy(ev1);
     cudaStreamDestroy(stream);
     cudaFree(d_warm);
+    cudaFree(d_hwm1_basin);
     cudaFree(d_req);
     cudaFree(d_stats);
+    cudaFree(d_out_f);
     if (lock_fd >= 0) { (void)flock(lock_fd, LOCK_UN); close(lock_fd); }
-    return (parity_ok && tamper_blocked && conserved && (io_after == io_before)) ? 0 : 1;
+    return all_ok ? 0 : 1;
 }

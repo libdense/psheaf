@@ -6,7 +6,7 @@ NVCC_CC  ?= clang-14
 LEAN     ?= lean
 
 CFLAGS   := -O3 -std=c11 -Wall -Wextra -Werror -ffp-contract=off
-WFLAGS   := --target=wasm32 -O3 -msimd128 -mbulk-memory -fno-builtin -nostdlib -ffp-contract=off -Wall -Wextra -Werror
+WFLAGS   := --target=wasm32 -Oz -msimd128 -mbulk-memory -fno-builtin -nostdlib -fvisibility=hidden -ffp-contract=off -Wall -Wextra -Werror -Wl,--strip-all
 
 .PHONY: all native wasm cuda lean test bench verify-asan-ubsan verify-zero-fma verify-cuda-parity check-loc clean
 
