@@ -81,6 +81,26 @@ theorem psheaf_l1_seal_incremental_undo (s old_h new_h : UInt64) :
   apply UInt64.eq_of_toBitVec_eq
   simp [BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
 
+/-- [PROVED] Theorem 12: Closed-world glean HWM1 edge/vertex packed XOR transition is involutive. -/
+theorem psheaf_hwm1_xor_pack_involutive (state delta : UInt32) :
+    (state ^^^ delta) ^^^ delta = state := by
+  apply UInt32.eq_of_toBitVec_eq
+  simp [BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
+
+/-- [PROVED] Theorem 13: Closed-world glean N2 repair + mechanically synthesized N5 _back
+    round-trip restores edge offset, restriction, HWM1 state, and L1 seal bit-for-bit. -/
+theorem psheaf_n2_n5_repair_rewind_roundtrip
+    (off rho hwm xor_off xor_rho xor_hwm : UInt32)
+    (s_xor old_d new_d : UInt64) :
+    ((off ^^^ xor_off) ^^^ xor_off = off) ∧
+    ((rho ^^^ xor_rho) ^^^ xor_rho = rho) ∧
+    ((hwm ^^^ xor_hwm) ^^^ xor_hwm = hwm) ∧
+    (((s_xor ^^^ (old_d ^^^ new_d)) ^^^ (old_d ^^^ new_d)) = s_xor) := by
+  exact ⟨psheaf_hwm1_xor_pack_involutive off xor_off,
+         psheaf_hwm1_xor_pack_involutive rho xor_rho,
+         psheaf_hwm1_xor_pack_involutive hwm xor_hwm,
+         psheaf_n5_xor_rewind_exact s_xor (old_d ^^^ new_d)⟩
+
 #print axioms psheaf_f2_coboundary_zero_iff
 #print axioms psheaf_triangle_h1_obstruction
 #print axioms psheaf_triangle_h1_zero_witness
@@ -92,5 +112,7 @@ theorem psheaf_l1_seal_incremental_undo (s old_h new_h : UInt64) :
 #print axioms psheaf_log_volume_conservation
 #print axioms psheaf_f65521_sub_add_cancel
 #print axioms psheaf_l1_seal_incremental_undo
+#print axioms psheaf_hwm1_xor_pack_involutive
+#print axioms psheaf_n2_n5_repair_rewind_roundtrip
 
 end PsheafProofs

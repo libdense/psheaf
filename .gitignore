@@ -1,6 +1,9 @@
 bin/psheaf
 bin/psheaf_gpu
+bin/psheaf_gpu_sm75.cubin
 bin/psheaf_asan
+bin/psheaf_glean_true
+build/
 *.tmp
 __pycache__/
 *.pyc

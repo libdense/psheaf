@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,14 +37,18 @@ def main():
         b_o0 = td_p / "psheaf_o0"
         b_cl = td_p / "psheaf_clang"
         b_as = td_p / "psheaf_asan"
+        b_gt = td_p / "psheaf_glean_true"
+        inc_flags = [f"-I{ROOT / 'include'}", f"-I{ROOT / 'build'}"]
         builds = [
             (["gcc", "-O0", "-std=c11", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off",
-              "-DPSHEAF_NATIVE_MAIN", str(ROOT / "src/psheaf_core.c"), "-o", str(b_o0)], "gcc_o0"),
+              *inc_flags, "-DPSHEAF_NATIVE_MAIN", str(ROOT / "src/psheaf_core.c"), "-o", str(b_o0)], "gcc_o0"),
             (["clang", "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off",
-              "-DPSHEAF_NATIVE_MAIN", str(ROOT / "src/psheaf_core.c"), "-o", str(b_cl)], "clang_o3"),
+              *inc_flags, "-DPSHEAF_NATIVE_MAIN", str(ROOT / "src/psheaf_core.c"), "-o", str(b_cl)], "clang_o3"),
             (["clang", "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off",
               "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-              "-DPSHEAF_NATIVE_MAIN", str(ROOT / "src/psheaf_core.c"), "-o", str(b_as)], "asan_ubsan"),
+              *inc_flags, "-DPSHEAF_NATIVE_MAIN", str(ROOT / "src/psheaf_core.c"), "-o", str(b_as)], "asan_ubsan"),
+            (["gcc", "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off",
+              *inc_flags, "-DGLEAN_TRUE", "-DPSHEAF_NATIVE_MAIN", str(ROOT / "src/psheaf_core.c"), "-o", str(b_gt)], "glean_true"),
         ]
         for cmd, tag in builds:
             rc, _, err = run_cmd(cmd)
@@ -56,11 +61,18 @@ def main():
             ("gcc_o0", [str(b_o0), "verify"]),
             ("clang_o3", [str(b_cl), "verify"]),
             ("asan_ubsan", [str(b_as), "verify"]),
+            ("glean_true", [str(b_gt), "verify"]),
             ("wasm32", ["node", str(ROOT / "bin/psheaf.mjs"), "verify"]),
         ]:
             rc, out, err = run_cmd(cmd)
             if rc != 0:
                 fail(f"verify {tag} failed: {err}")
+            if tag == "glean_true":
+                m_gt = re.search(r"(\d+) numbers were asked for and (\d+) of them were wrong", err)
+                if not m_gt or int(m_gt.group(1)) <= 0 or int(m_gt.group(2)) != 0:
+                    fail(f"GLEAN_TRUE gate failed: {err}")
+                results["glean_true_asked"] = int(m_gt.group(1))
+                results["glean_true_wrong"] = int(m_gt.group(2))
             obj = json.loads(out.strip())
             if obj.get("status") != "PASS":
                 fail(f"verify {tag} not PASS: {obj}")
@@ -71,8 +83,20 @@ def main():
             hashes[tag] = obj["selftest_hash"]
 
         if len(set(hashes.values())) != 1:
-            fail(f"5-way selftest hash mismatch: {hashes}")
-        results["parity_5way_hash"] = next(iter(hashes.values()))
+            fail(f"6-way selftest hash mismatch: {hashes}")
+        results["parity_6way_hash"] = next(iter(hashes.values()))
+
+    # 2b. Verify glean 0.8.1 closed-world receipts (closed=true, foreign=[])
+    seals = sorted((ROOT / "receipts").glob("seal_*.json"))
+    if not seals:
+        fail("No receipts/seal_*.json found")
+    seal_summary = {}
+    for sf in seals:
+        sdata = json.loads(sf.read_text())
+        if sdata.get("closed") is not True or sdata.get("foreign") != []:
+            fail(f"Seal {sf.name} not closed/zero-foreign: {sdata}")
+        seal_summary[sf.name] = {"closed": sdata["closed"], "foreign": sdata["foreign"], "laws": len(sdata.get("laws", []))}
+    results["glean_seals"] = seal_summary
 
     # 3. CPU zero-FMA and zero-libm check
     rc, dis, _ = run_cmd(["objdump", "-d", str(ROOT / "bin/psheaf")])
@@ -124,7 +148,8 @@ def main():
         results["gpu_swarm"] = gobj
 
     # 8. Pure-kernel Lean 4.37.1 proof spine
-    rc_l, out_l, err_l = run_cmd(["lean", "-DwarningAsError=true", str(ROOT / "lean/PsheafProofs.lean")])
+    lean_bin = shutil.which("lean") or str(Path.home() / ".elan" / "bin" / "lean")
+    rc_l, out_l, err_l = run_cmd([lean_bin, "-DwarningAsError=true", str(ROOT / "lean/PsheafProofs.lean")])
     if rc_l != 0 or "sorryAx" in (out_l + err_l):
         fail(f"Lean gate failed: {out_l}\n{err_l}")
     results["lean_theorems_verified"] = len(re.findall(r"^'PsheafProofs\.", out_l, re.M))

@@ -28,18 +28,12 @@ __host__ __device__ static inline int psg_ct_eq64(uint64_t a, uint64_t b) {
     return (int)(1u ^ (uint32_t)((d | (0ULL - d)) >> 63u));
 }
 
-__host__ __device__ static inline uint64_t psg_rotl64(uint64_t x, uint32_t r) {
-    uint32_t s = r & 63u;
-    return (x << s) | (x >> ((64u - s) & 63u));
-}
-
 __host__ __device__ static inline uint64_t psg_siparx(uint64_t acc, uint64_t w, uint64_t key) {
-    uint64_t v0 = acc ^ key ^ 0x736f6d6570736575ULL;
-    uint64_t v1 = w ^ 0x646f72616e646f6dULL;
-    v0 += v1; v1 = psg_rotl64(v1, 13u); v1 ^= v0; v0 = psg_rotl64(v0, 32u);
-    v0 += v1; v1 = psg_rotl64(v1, 17u); v1 ^= v0; v0 = psg_rotl64(v0, 21u);
-    v0 += v1; v1 = psg_rotl64(v1, 16u); v1 ^= v0;
-    return v0 ^ v1;
+    psheaf_repair_hwm1 rw;
+    rw.sip_v0[0] = acc ^ key ^ 0x736f6d6570736575ULL;
+    rw.sip_v1[0] = w ^ 0x646f72616e646f6dULL;
+    psheaf_siparx_rounds(&rw);
+    return rw.sip_v0[0] ^ rw.sip_v1[0];
 }
 
 __host__ __device__ static inline uint64_t psg_hwm1_mac32(const PsHwm1Frame32 *f, uint64_t key) {
@@ -94,23 +88,7 @@ __host__ __device__ static inline uint32_t psg_wafom_dir(uint32_t bit_idx) {
 }
 
 __host__ __device__ static inline uint16_t psg_fq_reduce(uint32_t a) {
-    uint32_t q_est = (uint32_t)(((uint64_t)a * 65551ULL) >> 32u);
-    uint32_t r = a - q_est * PS_PRIME_Q;
-    uint32_t m1 = 0u - (uint32_t)(r >= PS_PRIME_Q);
-    r -= m1 & PS_PRIME_Q;
-    uint32_t m2 = 0u - (uint32_t)(r >= PS_PRIME_Q);
-    r -= m2 & PS_PRIME_Q;
-    return (uint16_t)r;
-}
-
-__host__ __device__ static inline uint16_t psg_fq_sub(uint16_t a, uint16_t b) {
-    uint32_t d = (uint32_t)a + PS_PRIME_Q - (uint32_t)b;
-    uint32_t m = 0u - (uint32_t)(d >= PS_PRIME_Q);
-    return (uint16_t)(d - (m & PS_PRIME_Q));
-}
-
-__host__ __device__ static inline uint16_t psg_fq_mul(uint16_t a, uint16_t b) {
-    return psg_fq_reduce((uint32_t)a * (uint32_t)b);
+    return (uint16_t)gl_ps_fq_reduce((int64_t)a);
 }
 
 /* 1-byte HWM1 basin sector byte: bits[7:6]=N3a (0=clean, 1=repairable, 3=Byzantine NC) */
@@ -150,53 +128,58 @@ __host__ __device__ static inline void psg_eval_candidate(
     uint16_t expect_off2 = psg_fq_reduce((uint32_t)off0 + (uint32_t)off1);
     uint16_t off2 = expect_off2 ^ (uint16_t)(is_rep ? 1u : (is_byz ? 7u : 0u));
 
-    /* Phase 1: Two-Speed Merlin Funnel (Tier-0 4-pt fail-fast -> Tier-1 64-pt WAFOM QMC) */
-    uint32_t qmc_pass = 0u, evals = 0u, gray = 0u, acc = 0u, merlin_early_exit = 0u;
+    /* Phase 1: Two-Speed Merlin Funnel via closed-world glean WAFOM coboundary law */
+    psheaf_cohomology cw;
+    cw.wafom_acc[0] = 0u;
+    cw.wafom_pass[0] = 0u;
+    uint32_t evals = 0u, gray = 0u, merlin_early_exit = 0u;
     for (uint32_t pt0 = 0u; pt0 < 4u; ++pt0) {
         if (pt0 > 0u) gray ^= psg_wafom_dir(psg_ctz32(pt0));
         uint16_t alpha = psg_fq_reduce((gray & 0x7FFFu) + 1u);
-        uint16_t lhs = psg_fq_reduce((uint32_t)psg_fq_mul(alpha, off0) + (uint32_t)psg_fq_mul(alpha, off1));
-        uint16_t rhs = psg_fq_mul(alpha, off2);
+        uint32_t prev_pass = cw.wafom_pass[0];
+        psheaf_wafom_coboundary_step(&cw, (int64_t)alpha, (int64_t)off0, (int64_t)off1, (int64_t)off2, (int64_t)is_byz);
         evals++;
-        acc ^= ((uint32_t)lhs << 16u) ^ (uint32_t)rhs;
-        if (psg_fq_sub(lhs, rhs) == 0u && is_byz == 0u) qmc_pass++;
-        else merlin_early_exit = 1u;
+        if (cw.wafom_pass[0] == prev_pass) merlin_early_exit = 1u;
     }
     if (!merlin_early_exit) {
         for (uint32_t pt = 4u; pt < 64u; ++pt) {
             gray ^= psg_wafom_dir(psg_ctz32(pt));
             uint16_t alpha = psg_fq_reduce((gray & 0x7FFFu) + 1u);
-            uint16_t lhs = psg_fq_reduce((uint32_t)psg_fq_mul(alpha, off0) + (uint32_t)psg_fq_mul(alpha, off1));
-            uint16_t rhs = psg_fq_mul(alpha, off2);
+            uint32_t prev_pass = cw.wafom_pass[0];
+            psheaf_wafom_coboundary_step(&cw, (int64_t)alpha, (int64_t)off0, (int64_t)off1, (int64_t)off2, (int64_t)is_byz);
             evals++;
-            acc ^= ((uint32_t)lhs << 16u) ^ (uint32_t)rhs;
-            if (psg_fq_sub(lhs, rhs) == 0u && is_byz == 0u) qmc_pass++;
-            else { merlin_early_exit = 1u; break; }
+            if (cw.wafom_pass[0] == prev_pass) { merlin_early_exit = 1u; break; }
         }
     }
     evals += 3u; /* 3 NCs */
 
     uint32_t st = 0u;
-    if (qmc_pass == 64u && is_byz == 0u) {
+    if (cw.wafom_pass[0] == 64u && is_byz == 0u) {
         st = 0u; /* CLEAN */
     } else {
-        /* Phase 2a: N2 XOR repair */
+        /* Phase 2a: N2 XOR repair via closed-world glean law */
         evals++;
-        uint16_t cand = off2 ^ 1u;
+        psheaf_repair_hwm1 rw;
+        rw.edge_offset[0] = (uint32_t)off2;
+        rw.edge_rho_v[0] = 0u;
+        rw.edge_hwm1[0] = (uint32_t)basin_byte;
+        psheaf_n2_edge_repair(&rw, 1, 0, 0, 0);
+        uint16_t cand = (uint16_t)rw.edge_offset[0];
         if (cand == expect_off2 && is_byz == 0u) {
             off2 = cand;
-            /* Phase 2b: Full 64 + 3 re-certification */
-            uint32_t rq = 0u, g2 = 0u;
+            /* Phase 2b: Full 64 + 3 re-certification via closed-world glean law */
+            psheaf_cohomology cw2;
+            cw2.wafom_acc[0] = cw.wafom_acc[0];
+            cw2.wafom_pass[0] = 0u;
+            uint32_t g2 = 0u;
             for (uint32_t pt = 0u; pt < 64u; ++pt) {
                 if (pt > 0u) g2 ^= psg_wafom_dir(psg_ctz32(pt));
                 uint16_t alpha = psg_fq_reduce((g2 & 0x7FFFu) + 1u);
-                uint16_t lhs = psg_fq_reduce((uint32_t)psg_fq_mul(alpha, off0) + (uint32_t)psg_fq_mul(alpha, off1));
-                uint16_t rhs = psg_fq_mul(alpha, off2);
-                if (lhs == rhs) rq++;
-                acc ^= (uint32_t)lhs;
+                psheaf_wafom_coboundary_step(&cw2, (int64_t)alpha, (int64_t)off0, (int64_t)off1, (int64_t)off2, 0);
             }
+            cw.wafom_acc[0] = cw2.wafom_acc[0];
             evals += 67u;
-            st = (rq == 64u) ? 1u : 2u;
+            st = (cw2.wafom_pass[0] == 64u) ? 1u : 2u;
         } else {
             st = 2u; /* 100% Byzantine quarantine */
         }
@@ -204,7 +187,7 @@ __host__ __device__ static inline void psg_eval_candidate(
 
     *status_out = st;
     *evals_out = evals;
-    *sig_out = psg_feistel32(acc ^ st ^ evals, perm ^ seed);
+    *sig_out = psg_feistel32(cw.wafom_acc[0] ^ st ^ evals, perm ^ seed);
 }
 
 __global__ void ps_gpu_warmup_kernel(uint32_t *flag) {

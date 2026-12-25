@@ -10,6 +10,14 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* Glean 0.8.1 closed-world reversible law kernels (closed=true, foreign=[], 0-import WASM32) */
+#undef GLEAN_CHECK
+#if defined(__wasm__)
+#undef GLEAN_TRUE
+#endif
+#include "../build/psheaf_cohomology.inc"
+#include "../build/psheaf_repair_hwm1.inc"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -215,41 +223,30 @@ static inline uint32_t ps_ctz64(uint64_t x) {
 #endif
 }
 
-/* Keyed SipARX-64 word mixer (zero LUT, zero division, strictly constant-time) */
+/* Keyed SipARX-64 word mixer via glean 0.8.1 closed-world reversible law (zero LUT, CT) */
 static inline uint64_t ps_siparx_mix(uint64_t acc, uint64_t word, uint64_t key) {
-    uint64_t v0 = acc ^ key ^ 0x736f6d6570736575ULL;
-    uint64_t v1 = word ^ 0x646f72616e646f6dULL;
-    v0 += v1; v1 = ps_rotl64(v1, 13u); v1 ^= v0; v0 = ps_rotl64(v0, 32u);
-    v0 += v1; v1 = ps_rotl64(v1, 17u); v1 ^= v0; v0 = ps_rotl64(v0, 21u);
-    v0 += v1; v1 = ps_rotl64(v1, 16u); v1 ^= v0;
-    return v0 ^ v1;
+    psheaf_repair_hwm1 rw;
+    rw.sip_v0[0] = acc ^ key ^ 0x736f6d6570736575ULL;
+    rw.sip_v1[0] = word ^ 0x646f72616e646f6dULL;
+    psheaf_siparx_rounds(&rw);
+    return rw.sip_v0[0] ^ rw.sip_v1[0];
 }
 
-/* Branchless Zero-LUT Barrett reduction mod q = 65521 (0 ternary cmp branches!) */
+/* Branchless Zero-LUT Barrett reduction mod q = 65521 via glean 0.8.1 closed-world fn */
 static inline uint16_t ps_fq_reduce(uint64_t a) {
-    uint64_t q_est = (a * 65551ULL) >> 32u;
-    uint64_t r = a - q_est * (uint64_t)PS_PRIME_Q;
-    uint64_t m1 = 0ULL - (uint64_t)(r >= (uint64_t)PS_PRIME_Q);
-    r -= m1 & (uint64_t)PS_PRIME_Q;
-    uint64_t m2 = 0ULL - (uint64_t)(r >= (uint64_t)PS_PRIME_Q);
-    r -= m2 & (uint64_t)PS_PRIME_Q;
-    return (uint16_t)r;
+    return (uint16_t)gl_ps_fq_reduce((int64_t)a);
 }
 
 static inline uint16_t ps_fq_add(uint16_t a, uint16_t b) {
-    uint32_t s = (uint32_t)a + (uint32_t)b;
-    uint32_t m = 0u - (uint32_t)(s >= PS_PRIME_Q);
-    return (uint16_t)(s - (m & PS_PRIME_Q));
+    return (uint16_t)gl_ps_fq_add((int64_t)a, (int64_t)b);
 }
 
 static inline uint16_t ps_fq_sub(uint16_t a, uint16_t b) {
-    uint32_t d = (uint32_t)a + PS_PRIME_Q - (uint32_t)b;
-    uint32_t m = 0u - (uint32_t)(d >= PS_PRIME_Q);
-    return (uint16_t)(d - (m & PS_PRIME_Q));
+    return (uint16_t)gl_ps_fq_sub((int64_t)a, (int64_t)b);
 }
 
 static inline uint16_t ps_fq_mul(uint16_t a, uint16_t b) {
-    return ps_fq_reduce((uint64_t)a * (uint64_t)b);
+    return (uint16_t)gl_ps_fq_mul((int64_t)a, (int64_t)b);
 }
 
 /* Constant-time Zero-LUT F_65521 inverse via 16-step binary Fermat exponentiation */

@@ -35,9 +35,14 @@ static int ps_cmp_bytes(const void *a, const void *b, size_t n) {
 }
 
 static void ps_l1_seal_apply(PsIncSeal20 *s, uint64_t old_digest, uint64_t new_digest) {
-    s->xor_acc ^= old_digest ^ new_digest;
-    s->sum_acc = (s->sum_acc - old_digest) + new_digest;
-    s->change_count++;
+    psheaf_repair_hwm1 rw;
+    rw.seal_xor[0] = s->xor_acc;
+    rw.seal_sum[0] = s->sum_acc;
+    rw.seal_cnt[0] = s->change_count;
+    psheaf_l1_seal_delta(&rw, (int64_t)old_digest, (int64_t)new_digest);
+    s->xor_acc = rw.seal_xor[0];
+    s->sum_acc = rw.seal_sum[0];
+    s->change_count = rw.seal_cnt[0];
 }
 
 static uint64_t ps_edge_digest(const PsEdge16 *e, uint64_t key) {
@@ -58,11 +63,6 @@ static void ps_set_active_bit(PsCavity16K *cav, uint32_t idx, int active) {
         if (active) cav->active_edge_mask_hi |= bit;
         else cav->active_edge_mask_hi &= ~bit;
     }
-}
-
-static void ps_set_cocycle_bit(PsCavity16K *cav, uint32_t idx) {
-    if (idx < 64u) cav->cocycle_mask_lo |= (1ULL << idx);
-    else if (idx < PS_MAX_EDGES) cav->cocycle_mask_hi |= (1ULL << (idx - 64u));
 }
 
 void psheaf_init(PsCavity16K *cav, uint32_t n_verts, uint32_t field_mode, uint64_t hwm1_key) {
@@ -97,15 +97,21 @@ int psheaf_add_edge(PsCavity16K *cav, uint16_t u, uint16_t v,
                    ? PS_N3A_VACUUM : PS_N3A_ACTIVE;
     e->pass_h_tag = ps_edge_pass_h_compute(e, n3a, 0u, cav->hwm1_key);
 
-    /* Update 1-byte HWM1 vertex & edge state tables ([2b N3a | 3b defect heat | 3b coupling flux]) */
-    uint32_t fu = ps_hwm1_state_flux(cav->hwm1_vert_state[u]);
-    uint32_t fv = ps_hwm1_state_flux(cav->hwm1_vert_state[v]);
-    if (n3a != PS_N3A_VACUUM) {
-        if (fu < 7u) fu++;
-        if (fv < 7u) fv++;
-    }
-    cav->hwm1_vert_state[u] = ps_hwm1_state_pack(n3a, ps_hwm1_state_heat(cav->hwm1_vert_state[u]), fu);
-    cav->hwm1_vert_state[v] = ps_hwm1_state_pack(n3a, ps_hwm1_state_heat(cav->hwm1_vert_state[v]), fv);
+    /* Update 1-byte HWM1 vertex & edge state tables via closed-world glean law */
+    uint8_t cur_vu = cav->hwm1_vert_state[u];
+    uint8_t cur_vv = cav->hwm1_vert_state[v];
+    uint32_t fu_old = ps_hwm1_state_flux(cur_vu);
+    uint32_t fv_old = ps_hwm1_state_flux(cur_vv);
+    uint32_t fu = (n3a != PS_N3A_VACUUM && fu_old < 7u) ? (fu_old + 1u) : fu_old;
+    uint32_t fv = (n3a != PS_N3A_VACUUM && fv_old < 7u) ? (fv_old + 1u) : fv_old;
+    psheaf_repair_hwm1 rw_v;
+    rw_v.vert_hwm1_u[0] = (uint32_t)cur_vu;
+    rw_v.vert_hwm1_v[0] = (uint32_t)cur_vv;
+    psheaf_hwm1_vert_flux_step(&rw_v,
+        (int64_t)(ps_hwm1_state_n3a(cur_vu) ^ n3a), (int64_t)(fu_old ^ fu),
+        (int64_t)(ps_hwm1_state_n3a(cur_vv) ^ n3a), (int64_t)(fv_old ^ fv));
+    cav->hwm1_vert_state[u] = (uint8_t)rw_v.vert_hwm1_u[0];
+    cav->hwm1_vert_state[v] = (uint8_t)rw_v.vert_hwm1_v[0];
     uint32_t eflux = (fu + fv) >> 1u;
     cav->hwm1_edge_state[idx] = ps_hwm1_state_pack(n3a, (e->offset != 0u) ? 1u : 0u, eflux);
 
@@ -119,9 +125,10 @@ static void psheaf_solve_f2(PsCavity16K *cav, uint64_t *evals_out) {
     uint64_t piv_mask[PS_MAX_VERTS];
     uint64_t piv_rhs = 0ULL;
     uint64_t piv_present = 0ULL;
-    uint32_t rank = 0u;
-    uint32_t dim_h1 = 0u;
     uint64_t evals = 0u;
+    psheaf_cohomology cw;
+    ps_zero_bytes(&cw, sizeof(cw));
+    cw.dim_h0[0] = cav->n_verts;
 
     for (uint32_t i = 0u; i < PS_MAX_VERTS; ++i) piv_mask[i] = 0ULL;
     cav->cocycle_mask_lo = 0ULL;
@@ -151,34 +158,37 @@ static void psheaf_solve_f2(PsCavity16K *cav, uint64_t *evals_out) {
                 continue;
             }
             const PsEdge16 *e = &cav->edges[ei];
-            uint64_t row = 0ULL;
-            if (e->rho_u & 1u) row ^= (1ULL << e->u);
-            if (e->rho_v & 1u) row ^= (1ULL << e->v);
-            uint64_t rhs = (uint64_t)(e->offset & 1u);
+            cw.f2_row[0] = 0ULL;
+            cw.f2_rhs[0] = 0ULL;
+            psheaf_f2_coboundary_build(&cw, (int64_t)e->u, (int64_t)e->v,
+                                       (int64_t)e->rho_u, (int64_t)e->rho_v, (int64_t)e->offset);
             evals++;
 
-            while (row != 0ULL) {
-                uint32_t p = ps_ctz64(row);
+            while (cw.f2_row[0] != 0ULL) {
+                uint32_t p = ps_ctz64(cw.f2_row[0]);
                 if ((piv_present >> p) & 1ULL) {
-                    row ^= piv_mask[p];
-                    rhs ^= ((piv_rhs >> p) & 1ULL);
+                    psheaf_f2_elim_pivot(&cw, (int64_t)piv_mask[p], (int64_t)((piv_rhs >> p) & 1ULL));
                 } else {
-                    piv_mask[p] = row;
+                    piv_mask[p] = cw.f2_row[0];
                     piv_present |= (1ULL << p);
-                    if (rhs) piv_rhs |= (1ULL << p);
-                    rank++;
-                    row = 0ULL;
-                    rhs = 0ULL;
+                    if (cw.f2_rhs[0]) piv_rhs |= (1ULL << p);
+                    psheaf_h0_rank_update(&cw, 1);
+                    cw.f2_row[0] = 0ULL;
+                    cw.f2_rhs[0] = 0ULL;
                     break;
                 }
             }
-            if (rhs != 0ULL) {
-                dim_h1++;
-                ps_set_cocycle_bit(cav, ei);
-                /* Bump defect heat in 1-byte HWM1 edge & vertex state tables */
-                uint32_t h_e = ps_hwm1_state_heat(st_b);
-                if (h_e < 7u) h_e++;
-                cav->hwm1_edge_state[ei] = ps_hwm1_state_pack(PS_N3A_PARADOX_QUAR, h_e, ps_hwm1_state_flux(st_b));
+            if (cw.f2_rhs[0] != 0ULL) {
+                psheaf_h1_cocycle_accum(&cw, (int64_t)ei, 1);
+                /* Bump defect heat in 1-byte HWM1 edge state table via closed-world glean law */
+                uint32_t h_old = ps_hwm1_state_heat(st_b);
+                uint32_t h_new = (h_old < 7u) ? (h_old + 1u) : h_old;
+                psheaf_repair_hwm1 rw_h;
+                rw_h.edge_hwm1[0] = (uint32_t)st_b;
+                psheaf_hwm1_edge_heat_step(&rw_h,
+                    (int64_t)(ps_hwm1_state_n3a(st_b) ^ PS_N3A_PARADOX_QUAR),
+                    (int64_t)(h_old ^ h_new));
+                cav->hwm1_edge_state[ei] = (uint8_t)rw_h.edge_hwm1[0];
             }
         }
     }
@@ -197,19 +207,21 @@ static void psheaf_solve_f2(PsCavity16K *cav, uint64_t *evals_out) {
         cav->fq_sol[v] = cav->stalk_val[v];
     }
 
-    cav->dim_h0 = 0u;
-    if (cav->n_verts >= rank) cav->dim_h0 = cav->n_verts - rank;
-    cav->dim_h1 = dim_h1;
+    cav->cocycle_mask_lo = cw.cocycle_lo[0];
+    cav->cocycle_mask_hi = cw.cocycle_hi[0];
+    cav->dim_h0 = cw.dim_h0[0];
+    cav->dim_h1 = cw.dim_h1[0];
     if (evals_out) *evals_out = evals;
 }
 
 static void psheaf_solve_f65521(PsCavity16K *cav, uint64_t *evals_out) {
     uint64_t piv_present = 0ULL;
-    uint32_t rank = 0u;
-    uint32_t dim_h1 = 0u;
     uint64_t evals = 0u;
     uint32_t nv = cav->n_verts;
     uint16_t cur[PS_MAX_VERTS];
+    psheaf_cohomology cw;
+    ps_zero_bytes(&cw, sizeof(cw));
+    cw.dim_h0[0] = nv;
 
     ps_zero_bytes(cav->scratch.fq_mat, sizeof(cav->scratch.fq_mat));
     ps_zero_bytes(cav->fq_rhs, sizeof(cav->fq_rhs));
@@ -264,17 +276,21 @@ static void psheaf_solve_f65521(PsCavity16K *cav, uint64_t *evals_out) {
                     }
                     cav->fq_rhs[p] = ps_fq_mul(rhs, inv_c);
                     piv_present |= (1ULL << p);
-                    rank++;
+                    psheaf_h0_rank_update(&cw, 1);
                     inserted = 1;
                     break;
                 }
             }
             if (!inserted && rhs != 0u) {
-                dim_h1++;
-                ps_set_cocycle_bit(cav, ei);
-                uint32_t h_e = ps_hwm1_state_heat(st_b);
-                if (h_e < 7u) h_e++;
-                cav->hwm1_edge_state[ei] = ps_hwm1_state_pack(PS_N3A_PARADOX_QUAR, h_e, ps_hwm1_state_flux(st_b));
+                psheaf_h1_cocycle_accum(&cw, (int64_t)ei, 1);
+                uint32_t h_old = ps_hwm1_state_heat(st_b);
+                uint32_t h_new = (h_old < 7u) ? (h_old + 1u) : h_old;
+                psheaf_repair_hwm1 rw_h;
+                rw_h.edge_hwm1[0] = (uint32_t)st_b;
+                psheaf_hwm1_edge_heat_step(&rw_h,
+                    (int64_t)(ps_hwm1_state_n3a(st_b) ^ PS_N3A_PARADOX_QUAR),
+                    (int64_t)(h_old ^ h_new));
+                cav->hwm1_edge_state[ei] = (uint8_t)rw_h.edge_hwm1[0];
             }
         }
     }
@@ -292,9 +308,10 @@ static void psheaf_solve_f65521(PsCavity16K *cav, uint64_t *evals_out) {
         cav->stalk_val[p] = cav->fq_sol[p];
     }
 
-    cav->dim_h0 = 0u;
-    if (nv >= rank) cav->dim_h0 = nv - rank;
-    cav->dim_h1 = dim_h1;
+    cav->cocycle_mask_lo = cw.cocycle_lo[0];
+    cav->cocycle_mask_hi = cw.cocycle_hi[0];
+    cav->dim_h0 = cw.dim_h0[0];
+    cav->dim_h1 = cw.dim_h1[0];
     if (evals_out) *evals_out = evals;
 }
 
@@ -385,21 +402,27 @@ int psheaf_repair_n2_hwm1(PsCavity16K *cav, const PsHwm1Frame32 *req, PsHwm1Fram
             PsEdge16 *e = &cav->edges[ei];
             uint64_t old_dig = ps_edge_digest(e, cav->hwm1_key);
             uint32_t prev_n3a = (e->pass_h_tag >> 30u) & 3u;
-            uint16_t target_off = 0u;
+            uint8_t prev_st = cav->hwm1_edge_state[ei];
+            uint32_t prev_hwm_n3a = ps_hwm1_state_n3a(prev_st);
+            uint32_t prev_heat = ps_hwm1_state_heat(prev_st);
+            psheaf_cohomology cw_t;
+            cw_t.fq_target[0] = 0u;
             if (cav->field_mode == PS_FIELD_F2) {
-                target_off = (uint16_t)(((e->rho_u & 1u) * (cav->stalk_val[e->u] & 1u)) ^
-                                        ((e->rho_v & 1u) * (cav->stalk_val[e->v] & 1u)));
+                psheaf_f2_target_offset(&cw_t, (int64_t)e->rho_u, (int64_t)cav->stalk_val[e->u],
+                                        (int64_t)e->rho_v, (int64_t)cav->stalk_val[e->v]);
             } else {
-                target_off = ps_fq_sub(ps_fq_mul(e->rho_u, cav->stalk_val[e->u]),
-                                       ps_fq_mul(e->rho_v, cav->stalk_val[e->v]));
+                psheaf_fq_coboundary_target(&cw_t, (int64_t)e->rho_u, (int64_t)cav->stalk_val[e->u],
+                                            (int64_t)e->rho_v, (int64_t)cav->stalk_val[e->v]);
             }
+            uint16_t target_off = (uint16_t)cw_t.fq_target[0];
             uint16_t xor_off = (uint16_t)(e->offset ^ target_off);
             if (cav->n5_top < PS_N5_UNDO_SLOTS) {
                 PsN5Undo16 *u = &cav->n5_undo[cav->n5_top++];
                 u->edge_idx = (uint16_t)ei;
                 u->xor_offset = xor_off;
                 u->xor_rho_v = 0u;
-                u->prev_n3a = (uint16_t)prev_n3a;
+                /* Pack [10..8: prev_heat | 5..4: prev_hwm_n3a | 1..0: prev_passh_n3a] */
+                u->prev_n3a = (uint16_t)((prev_heat << 8u) | (prev_hwm_n3a << 4u) | prev_n3a);
                 u->prev_seal_xor = cav->l1_seal.xor_acc;
             } else {
                 cav->undo_overflows++;
@@ -412,10 +435,16 @@ int psheaf_repair_n2_hwm1(PsCavity16K *cav, const PsHwm1Frame32 *req, PsHwm1Fram
                 d->active = 1u;
                 d->delta_mac = ps_siparx_mix((uint64_t)ei, (uint64_t)xor_off, cav->hwm1_key);
             }
-            e->offset ^= xor_off;
+            psheaf_repair_hwm1 rw;
+            rw.edge_offset[0] = (uint32_t)e->offset;
+            rw.edge_rho_v[0] = (uint32_t)e->rho_v;
+            rw.edge_hwm1[0] = (uint32_t)prev_st;
+            psheaf_n2_edge_repair(&rw, (int64_t)xor_off, 0,
+                (int64_t)(prev_hwm_n3a ^ PS_N3A_REPAIRED_N2), (int64_t)prev_heat);
+            e->offset = (uint16_t)rw.edge_offset[0];
+            e->rho_v = (uint16_t)rw.edge_rho_v[0];
+            cav->hwm1_edge_state[ei] = (uint8_t)rw.edge_hwm1[0];
             e->pass_h_tag = ps_edge_pass_h_compute(e, PS_N3A_REPAIRED_N2, 0u, cav->hwm1_key);
-            uint8_t prev_st = cav->hwm1_edge_state[ei];
-            cav->hwm1_edge_state[ei] = ps_hwm1_state_pack(PS_N3A_REPAIRED_N2, 0u, ps_hwm1_state_flux(prev_st));
             uint64_t new_dig = ps_edge_digest(e, cav->hwm1_key);
             ps_l1_seal_apply(&cav->l1_seal, old_dig, new_dig);
             cav->last_solved_seal = 0ULL;
@@ -451,13 +480,28 @@ int psheaf_rewind_n5_hwm1(PsCavity16K *cav, const PsHwm1Frame32 *req, PsHwm1Fram
         }
         PsEdge16 *e = &cav->edges[u.edge_idx];
         uint64_t cur_dig = ps_edge_digest(e, cav->hwm1_key);
-        e->offset ^= u.xor_offset;
-        e->rho_v ^= u.xor_rho_v;
-        e->pass_h_tag = ps_edge_pass_h_compute(e, u.prev_n3a, 0u, cav->hwm1_key);
-        uint8_t prev_st = cav->hwm1_edge_state[u.edge_idx];
-        cav->hwm1_edge_state[u.edge_idx] = ps_hwm1_state_pack(u.prev_n3a, 1u, ps_hwm1_state_flux(prev_st));
+        uint32_t prev_passh_n3a = (uint32_t)u.prev_n3a & 3u;
+        uint32_t prev_hwm_n3a = ((uint32_t)u.prev_n3a >> 4u) & 3u;
+        uint32_t prev_heat = ((uint32_t)u.prev_n3a >> 8u) & 7u;
+        /* Mechanically synthesized glean 0.8.1 inverse laws (ZERO hand-written inverses!) */
+        psheaf_repair_hwm1 rw;
+        rw.edge_offset[0] = (uint32_t)e->offset;
+        rw.edge_rho_v[0] = (uint32_t)e->rho_v;
+        rw.edge_hwm1[0] = (uint32_t)cav->hwm1_edge_state[u.edge_idx];
+        psheaf_n2_edge_repair_back(&rw, (int64_t)u.xor_offset, (int64_t)u.xor_rho_v,
+            (int64_t)(prev_hwm_n3a ^ PS_N3A_REPAIRED_N2), (int64_t)prev_heat);
+        e->offset = (uint16_t)rw.edge_offset[0];
+        e->rho_v = (uint16_t)rw.edge_rho_v[0];
+        cav->hwm1_edge_state[u.edge_idx] = (uint8_t)rw.edge_hwm1[0];
+        e->pass_h_tag = ps_edge_pass_h_compute(e, prev_passh_n3a, 0u, cav->hwm1_key);
         uint64_t restored_dig = ps_edge_digest(e, cav->hwm1_key);
-        ps_l1_seal_apply(&cav->l1_seal, cur_dig, restored_dig);
+        rw.seal_xor[0] = cav->l1_seal.xor_acc;
+        rw.seal_sum[0] = cav->l1_seal.sum_acc;
+        rw.seal_cnt[0] = cav->l1_seal.change_count;
+        psheaf_l1_seal_delta_back(&rw, (int64_t)restored_dig, (int64_t)cur_dig);
+        cav->l1_seal.xor_acc = rw.seal_xor[0];
+        cav->l1_seal.sum_acc = rw.seal_sum[0];
+        cav->l1_seal.change_count = rw.seal_cnt[0];
         cav->last_solved_seal = 0ULL;
         done++;
     }
@@ -619,6 +663,45 @@ int psheaf_selftest(PsCavity16K *cav, PsSelftestReport48 *rep) {
     req.aux = 1u;
     ps_hwm1_sign32(&req, cav->hwm1_key);
     if (psheaf_rewind_n5_hwm1(cav, &req, &resp) != PS_OK) rep->rewind_errors++;
+
+    /* 2b. Verify mechanically synthesized glean 0.8.1 *_back round-trip exactness */
+    {
+        psheaf_repair_hwm1 rw_rt, rw_snap;
+        ps_zero_bytes(&rw_rt, sizeof(rw_rt));
+        rw_rt.sip_v0[0] = 0x1122334455667788ULL;
+        rw_rt.sip_v1[0] = 0x99AABBCCDDEEFF00ULL;
+        rw_rt.edge_hwm1[0] = 0x5Au;
+        rw_rt.vert_hwm1_u[0] = 0x41u;
+        rw_rt.vert_hwm1_v[0] = 0x42u;
+        ps_copy_bytes(&rw_snap, &rw_rt, sizeof(rw_rt));
+        psheaf_siparx_rounds(&rw_rt);
+        psheaf_siparx_rounds_back(&rw_rt);
+        psheaf_hwm1_edge_heat_step(&rw_rt, 2, 3);
+        psheaf_hwm1_edge_heat_step_back(&rw_rt, 2, 3);
+        psheaf_hwm1_vert_flux_step(&rw_rt, 1, 2, 1, 3);
+        psheaf_hwm1_vert_flux_step_back(&rw_rt, 1, 2, 1, 3);
+        if (ps_cmp_bytes(&rw_rt, &rw_snap, sizeof(rw_rt)) != 0) rep->rewind_errors++;
+
+        psheaf_cohomology cw_rt, cw_snap;
+        ps_zero_bytes(&cw_rt, sizeof(cw_rt));
+        cw_rt.dim_h0[0] = 8u;
+        ps_copy_bytes(&cw_snap, &cw_rt, sizeof(cw_rt));
+        psheaf_f2_coboundary_build(&cw_rt, 1, 2, 1, 1, 1);
+        psheaf_f2_elim_pivot(&cw_rt, 6ULL, 1);
+        psheaf_f2_target_offset(&cw_rt, 1, 1, 1, 0);
+        psheaf_fq_coboundary_target(&cw_rt, 3, 5, 7, 11);
+        psheaf_h0_rank_update(&cw_rt, 1);
+        psheaf_h1_cocycle_accum(&cw_rt, 5, 1);
+        psheaf_wafom_coboundary_step(&cw_rt, 17, 100, 200, 300, 0);
+        psheaf_wafom_coboundary_step_back(&cw_rt, 17, 100, 200, 300, 0);
+        psheaf_h1_cocycle_accum_back(&cw_rt, 5, 1);
+        psheaf_h0_rank_update_back(&cw_rt, 1);
+        psheaf_fq_coboundary_target_back(&cw_rt, 3, 5, 7, 11);
+        psheaf_f2_target_offset_back(&cw_rt, 1, 1, 1, 0);
+        psheaf_f2_elim_pivot_back(&cw_rt, 6ULL, 1);
+        psheaf_f2_coboundary_build_back(&cw_rt, 1, 2, 1, 1, 1);
+        if (ps_cmp_bytes(&cw_rt, &cw_snap, sizeof(cw_rt)) != 0) rep->rewind_errors++;
+    }
 
     /* 3. 128/128 Pass-H + 256/256 HWM1 single-bit tamper refusal */
     rep->pass_h_tamper_tested = 128u;
