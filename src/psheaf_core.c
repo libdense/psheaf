@@ -14,15 +14,12 @@
 #include <unistd.h>
 #endif
 
-static void ps_zero_bytes(void *dst, size_t n) {
-    uint8_t *p = (uint8_t *)dst;
-    for (size_t i = 0u; i < n; ++i) p[i] = 0u;
+static inline void ps_zero_bytes(void *dst, size_t n) {
+    __builtin_memset(dst, 0, n);
 }
 
-static void ps_copy_bytes(void *dst, const void *src, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    for (size_t i = 0u; i < n; ++i) d[i] = s[i];
+static inline void ps_copy_bytes(void *dst, const void *src, size_t n) {
+    __builtin_memcpy(dst, src, n);
 }
 
 static int ps_cmp_bytes(const void *a, const void *b, size_t n) {
@@ -130,7 +127,6 @@ static void psheaf_solve_f2(PsCavity16K *cav, uint64_t *evals_out) {
     ps_zero_bytes(&cw, sizeof(cw));
     cw.dim_h0[0] = cav->n_verts;
 
-    for (uint32_t i = 0u; i < PS_MAX_VERTS; ++i) piv_mask[i] = 0ULL;
     cav->cocycle_mask_lo = 0ULL;
     cav->cocycle_mask_hi = 0ULL;
 
@@ -142,10 +138,7 @@ static void psheaf_solve_f2(PsCavity16K *cav, uint64_t *evals_out) {
         if (limit > 64u) limit = 64u;
         uint64_t valid = (limit == 64u) ? ~0ULL : ((1ULL << limit) - 1ULL);
         uint64_t skipped = valid & ~mask;
-        while (skipped) {
-            cav->vacuum_skips++;
-            skipped &= (skipped - 1ULL);
-        }
+        cav->vacuum_skips += (uint32_t)__builtin_popcountll(skipped);
         uint64_t rem = mask & valid;
         while (rem) {
             uint32_t bit = ps_ctz64(rem);
@@ -223,8 +216,6 @@ static void psheaf_solve_f65521(PsCavity16K *cav, uint64_t *evals_out) {
     ps_zero_bytes(&cw, sizeof(cw));
     cw.dim_h0[0] = nv;
 
-    ps_zero_bytes(cav->scratch.fq_mat, sizeof(cav->scratch.fq_mat));
-    ps_zero_bytes(cav->fq_rhs, sizeof(cav->fq_rhs));
     cav->cocycle_mask_lo = 0ULL;
     cav->cocycle_mask_hi = 0ULL;
 
@@ -236,10 +227,7 @@ static void psheaf_solve_f65521(PsCavity16K *cav, uint64_t *evals_out) {
         if (limit > 64u) limit = 64u;
         uint64_t valid = (limit == 64u) ? ~0ULL : ((1ULL << limit) - 1ULL);
         uint64_t skipped = valid & ~mask;
-        while (skipped) {
-            cav->vacuum_skips++;
-            skipped &= (skipped - 1ULL);
-        }
+        cav->vacuum_skips += (uint32_t)__builtin_popcountll(skipped);
         uint64_t rem = mask & valid;
         while (rem) {
             uint32_t bit = ps_ctz64(rem);

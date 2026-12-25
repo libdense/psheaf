@@ -33,7 +33,7 @@ world psheaf_cohomology closed where
     gl_ps_q_est(a) = shrl(mull(a, 65551), 32)
     gl_ps_r0(a) = subl(a, mull(gl_ps_q_est(a), 65521))
     gl_ps_sub_q(r) = subl(r, 65521 & subl(0, (shrl(subl(r, 65521), 63) & 1) ^ 1))
-    gl_ps_fq_reduce(a) = gl_ps_sub_q(gl_ps_sub_q(gl_ps_r0(a)))
+    gl_ps_fq_reduce(a) = gl_ps_sub_q(gl_ps_r0(a))
     gl_ps_fq_add(a, b) = gl_ps_sub_q(addl(a, b))
     gl_ps_fq_sub(a, b) = gl_ps_sub_q(subl(addl(a, 65521), b))
     gl_ps_fq_mul(a, b) = gl_ps_fq_reduce(mull(a, b))
@@ -81,15 +81,15 @@ law psheaf_h1_cocycle_accum(edge_idx, is_defect) of psheaf_cohomology {
   cocycle_hi[0] ^= gl_ps_bit_hi(edge_idx, is_defect)
 }
 
-/-- Reversible F_65521 WAFOM QMC coboundary check step (CPU/CUDA shared law). -/
+/-- Reversible F_65521 WAFOM QMC coboundary check step (EqSat-IPR factored: alpha*(off0+off1)). -/
 law psheaf_wafom_coboundary_step(alpha, off0, off1, off2, is_byz) of psheaf_cohomology {
   borrow wire[2] {
-    wire[0] ^= gl_ps_fq_add(gl_ps_fq_mul(alpha, off0), gl_ps_fq_mul(alpha, off1))
+    wire[0] ^= gl_ps_fq_mul(alpha, gl_ps_fq_add(off0, off1))
     wire[1] ^= gl_ps_fq_mul(alpha, off2)
     wafom_acc[0] ^= (shll(wire[0], 16) ^ wire[1]) & 4294967295
     wafom_pass[0] += gl_ps_is_zero64(gl_ps_fq_sub(wire[0], wire[1])) & ((is_byz & 1) ^ 1)
     wire[1] ^= gl_ps_fq_mul(alpha, off2)
-    wire[0] ^= gl_ps_fq_add(gl_ps_fq_mul(alpha, off0), gl_ps_fq_mul(alpha, off1))
+    wire[0] ^= gl_ps_fq_mul(alpha, gl_ps_fq_add(off0, off1))
   }
 }
 

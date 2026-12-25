@@ -249,19 +249,29 @@ static inline uint16_t ps_fq_mul(uint16_t a, uint16_t b) {
     return (uint16_t)gl_ps_fq_mul((int64_t)a, (int64_t)b);
 }
 
-/* Constant-time Zero-LUT F_65521 inverse via 16-step binary Fermat exponentiation */
+/* Constant-time Zero-LUT F_65521 inverse via fixed 21-mul Fermat addition chain (65519 = 0xFFEF) */
 static inline uint16_t ps_fq_inv(uint16_t a) {
-    uint32_t e = PS_PRIME_Q - 2u;
-    uint16_t res = 1u;
-    uint16_t base = a;
-    for (uint32_t bit = 0u; bit < 16u; ++bit) {
-        uint16_t prod = ps_fq_mul(res, base);
-        uint16_t take = (uint16_t)(0u - ((e >> bit) & 1u));
-        res = (uint16_t)((prod & take) | (res & (uint16_t)(~take)));
-        base = ps_fq_mul(base, base);
-    }
-    uint16_t nz = (uint16_t)(0u - (uint32_t)(1u ^ (uint32_t)ps_ct_eq32(a, 0u)));
-    return (uint16_t)(res & nz);
+    uint16_t a2   = ps_fq_mul(a, a);
+    uint16_t a3   = ps_fq_mul(a2, a);
+    uint16_t a6   = ps_fq_mul(a3, a3);
+    uint16_t a12  = ps_fq_mul(a6, a6);
+    uint16_t a14  = ps_fq_mul(a12, a2);
+    uint16_t a15  = ps_fq_mul(a14, a);
+    uint16_t t    = ps_fq_mul(a15, a15);
+    t = ps_fq_mul(t, t);
+    t = ps_fq_mul(t, t);
+    t = ps_fq_mul(t, t);
+    uint16_t a255 = ps_fq_mul(t, a15);
+    t = ps_fq_mul(a255, a255);
+    t = ps_fq_mul(t, t);
+    t = ps_fq_mul(t, t);
+    t = ps_fq_mul(t, t);
+    t = ps_fq_mul(t, a14);
+    t = ps_fq_mul(t, t);
+    t = ps_fq_mul(t, t);
+    t = ps_fq_mul(t, t);
+    t = ps_fq_mul(t, t);
+    return ps_fq_mul(t, a15);
 }
 
 /* ---- Pass-H 26-bit Standalone Integrity Tag (128/128 tamper catch, CT branchless) ---- */

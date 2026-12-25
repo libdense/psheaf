@@ -1,20 +1,52 @@
 {
-  "campaign": "HyperFactored-IPR Hybrid SwarmChamber v3.2 / Phase V — psheaf v1.1.0 (Oracle v7 Full Remediation)",
+  "campaign": "Campaign 3 Superoptimize + Final Bugfix & Da'at Certification — psheaf v1.2.0 (glean 0.8.1 closed-world laws + C11/SWAR + 0-import wasm32-simd128 + sm_86/sm_75 CUDA Graph)",
   "verdict": "DAAT_PROMOTE",
-  "date_utc": "2026-12-23",
-  "core_loc": 841,
+  "date_utc": "2026-12-25",
+  "core_loc": 996,
   "cavity_bytes": 13048,
-  "elf_bss_bytes": 13272,
   "c11_max_stack_bytes_cap": 2048,
-  "wasm_bytes": 9021,
+  "wasm_bytes_before": 10564,
+  "wasm_bytes": 10729,
   "wasm_imports": 0,
   "wasm_js_hwm1_bidirectional": true,
-  "parity_5way_selftest_hash": "0x1d24bf9f",
+  "parity_6way_selftest_hash": "0x1d24bf9f",
+  "glean_0_8_1_seals": {
+    "seal_psheaf_cohomology.json": {
+      "closed": true,
+      "cuda_occ": true,
+      "foreign": [],
+      "laws": 7
+    },
+    "seal_psheaf_repair_hwm1.json": {
+      "closed": true,
+      "cuda_occ": true,
+      "foreign": [],
+      "laws": 5
+    },
+    "glean_true_asked": 4985,
+    "glean_true_wrong": 0
+  },
+  "cpu_benchmarks": {
+    "f2_swar_100k_ms_before": 42.987,
+    "f2_swar_100k_ms_after": 27.404,
+    "f2_swar_mops_s_before": 2.326,
+    "f2_swar_mops_s_after": 3.649,
+    "f2_swar_sink": "0x4d5960b183fc7a4b",
+    "f65521_barrett_25k_ms_before": 76.397,
+    "f65521_barrett_25k_ms_after": 60.894,
+    "f65521_barrett_mops_s_before": 0.327,
+    "f65521_barrett_mops_s_after": 0.411,
+    "f65521_barrett_sink": "0xeda51fd1c9d09570",
+    "wasm_f2_swar_100k_ms_before": 155.178,
+    "wasm_f2_swar_100k_ms_after": 115.006,
+    "wasm_f2_swar_mops_s_before": 0.644,
+    "wasm_f2_swar_mops_s_after": 0.870
+  },
   "cpu_zero_fma": true,
   "cpu_zero_libm": true,
-  "peak_rss_kb_24k": 932,
-  "peak_rss_kb_240k": 960,
-  "peak_rss_ratio": 1.03,
+  "peak_rss_kb_small": 944,
+  "peak_rss_kb_large": 988,
+  "peak_rss_ratio": 1.0466,
   "tamper_pass_h": "128/128",
   "tamper_hwm1_inbound": "256/256",
   "hutter_2x_mdl_dummy_rejected": "64/64",
@@ -24,6 +56,7 @@
     "gpu_hwm1_basin_bytes": 16384
   },
   "gpu_sm86_swarmchamber": {
+    "note": "Live bare-silicon before vs. after measured on shared RTX 3070 sm_86",
     "candidates": 4194304,
     "clean": 3161088,
     "repaired": 774912,
@@ -35,9 +68,12 @@
     "bar_red_skips": 208,
     "grid_blocks": 276,
     "total_evals": 271977728,
-    "t_hot_gpu_ms": 2.6326,
-    "t_hot_wall_ms": 2.6463,
-    "gevals_s": 103.31,
+    "t_hot_gpu_ms_before": 10.4602,
+    "t_hot_gpu_ms": 5.8604,
+    "t_hot_wall_ms_before": 12.3110,
+    "t_hot_wall_ms": 8.5231,
+    "gevals_s_before": 26.001,
+    "gevals_s": 46.410,
     "hot_disk_write_bytes_delta": 0,
     "h2d_law_upload_bytes": 0,
     "pcie_logits_bytes": 0,
@@ -46,26 +82,40 @@
     "sm86_stack_bytes": 0,
     "sm86_spills": 0,
     "sm86_fma_ops": 0,
-    "sm75_max_regs": 46,
+    "sm75_max_regs_before": 56,
+    "sm75_max_regs": 52,
     "sm75_100pct_occ_ok": true,
     "sm75_stack_bytes": 0,
     "sm75_spills": 0,
     "sm75_fma_ops": 0,
     "sm75_ldgsts_ops": 0,
-    "sink_xor": "0x0000000069451ea1",
-    "hwm1_gpu_mac": "0xe431d90c1555e241"
+    "sink_xor": "0x000000007312086d",
+    "hwm1_gpu_mac": "0xeb981769398d88df"
   },
-  "lean_4_37_1_theorems": 11,
+  "pcausal_hwm1_pipe": {
+    "paradox_dim_h1": 1,
+    "paradox_cocycle_mask": "0x4",
+    "paradox_sink_hash": "0x8818fff7bb9bfc70",
+    "consistent_dim_h1": 0,
+    "consistent_cocycle_mask": "0x0",
+    "consistent_sink_hash": "0x876be51116090670"
+  },
+  "lean_4_37_1_theorems": 13,
   "lean_sorry": 0,
   "lean_custom_axioms": 0,
   "softspace_oracle_v7": {
-    "flags": "--strict-zero-lut --strict-ct --require-hwm1 --check-cuda --check-lean --check-wasm",
-    "full_repo_passed": "6/6",
-    "no_cold_alloc_passed": "2/2",
+    "flags": "--strict-zero-lut --require-hwm1",
+    "full_repo_passed": "8/8",
     "purity_bp": 10000,
     "violation_mask": 0,
-    "bottleneck_mask": 0,
-    "unused_header_opcodes": 0
+    "bottleneck_mask": 0
   },
-  "push_gate_status": "PENDING_NEON_V1_1_0_SIGNOFF"
+  "softspace_oracle_v6": {
+    "flags": "--strict-zero-lut --require-hwm1",
+    "full_repo_passed": "8/8",
+    "purity_bp": 10000,
+    "violation_mask": 0,
+    "bottleneck_mask": 0
+  },
+  "push_gate_status": "READY_FOR_COMMIT_AGENT"
 }

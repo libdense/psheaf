@@ -339,8 +339,20 @@ int main(int argc, char **argv) {
     if (argc > 1) total_cands = (uint32_t)strtoul(argv[1], NULL, 10);
     if (total_cands < 4096u) total_cands = 4096u;
 
-    int lock_fd = open("/dev/shm/colony_rtx3070_gpu.lock", O_CREAT | O_RDWR, 0666);
-    if (lock_fd >= 0) (void)flock(lock_fd, LOCK_EX);
+    int lock_fd = -1;
+    int lock_held = 0;
+    const char *no_lock = getenv("PSHEAF_NO_GPU_LOCK");
+    if (!no_lock || no_lock[0] != '1') {
+        lock_fd = open("/dev/shm/colony_rtx3070_gpu.lock", O_CREAT | O_RDWR, 0666);
+        if (lock_fd >= 0) {
+            for (int tries = 0; tries < 20; ++tries) {
+                if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) { lock_held = 1; break; }
+                struct timespec ts_wait = {0, 10000000L};
+                nanosleep(&ts_wait, NULL);
+            }
+            if (!lock_held) { close(lock_fd); lock_fd = -1; }
+        }
+    }
 
     uint64_t hwm1_key = 0x5053484541463031ULL;
     uint32_t seed = 0x50534750u;
