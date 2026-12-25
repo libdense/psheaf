@@ -129,11 +129,16 @@ def main():
     results["peak_rss_large_kb"] = rss_large
     results["peak_rss_ratio"] = round(ratio, 4)
 
-    # 6. Adversarial malformed & tampered HWM1 stdin pipe rejection (fail-closed)
-    bad_frame = "00" * 64 + "\n"
-    rc_bad, _, _ = run_cmd([str(ROOT / "bin/psheaf"), "verify", "--hwm1-stdin"], stdin_data=bad_frame)
-    if rc_bad == 0:
-        fail("tampered all-zero HWM1 frame accepted on stdin!")
+    # 6. Adversarial malformed, truncated, trailing-garbage & tampered HWM1 stdin pipe rejection (fail-closed)
+    bad_frames = [
+        ("tampered_zero", "00" * 64 + "\n"),
+        ("truncated_half", "00" * 32 + "\n"),
+        ("trailing_garbage", "00" * 64 + "ff\n"),
+    ]
+    for btag, bdata in bad_frames:
+        rc_bad, _, _ = run_cmd([str(ROOT / "bin/psheaf"), "verify", "--hwm1-stdin"], stdin_data=bdata)
+        if rc_bad == 0:
+            fail(f"adversarial HWM1 frame ({btag}) accepted on stdin!")
     results["hwm1_stdin_tamper_rejected"] = True
 
     # 7. GPU SwarmChamber parity & zero hot disk

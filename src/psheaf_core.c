@@ -470,14 +470,22 @@ int psheaf_rewind_n5_hwm1(PsCavity16K *cav, const PsHwm1Frame32 *req, PsHwm1Fram
     if (cav->n5_top == 0u) return PS_ERR_UNDO_EMPTY;
     uint32_t done = 0u;
     while (done < steps && cav->n5_top > 0u) {
-        PsN5Undo16 u = cav->n5_undo[--cav->n5_top];
-        /* A1: Read & verify corresponding n2_vault entry before involutory rollback! */
+        /* Peek and verify bounds + n2_vault delta_mac BEFORE mutating n5_top/n2_count (fail-closed) */
+        PsN5Undo16 u = cav->n5_undo[cav->n5_top - 1u];
+        if (u.edge_idx >= cav->n_edges) {
+            ps_zero_bytes(resp, sizeof(*resp));
+            return PS_ERR_BOUNDS;
+        }
         if (cav->n2_count > 0u) {
             const PsN2Delta16 *vd = &cav->n2_vault[cav->n2_count - 1u];
             uint64_t expect_mac = ps_siparx_mix((uint64_t)vd->edge_idx, (uint64_t)vd->xor_offset, cav->hwm1_key);
-            if (!ps_ct_eq64(expect_mac, vd->delta_mac)) return PS_ERR_PASS_H_TAMPER;
+            if (!ps_ct_eq64(expect_mac, vd->delta_mac)) {
+                ps_zero_bytes(resp, sizeof(*resp));
+                return PS_ERR_PASS_H_TAMPER;
+            }
             cav->n2_count--;
         }
+        cav->n5_top--;
         PsEdge16 *e = &cav->edges[u.edge_idx];
         uint64_t cur_dig = ps_edge_digest(e, cav->hwm1_key);
         uint32_t prev_passh_n3a = (uint32_t)u.prev_n3a & 3u;
@@ -703,6 +711,73 @@ int psheaf_selftest(PsCavity16K *cav, PsSelftestReport48 *rep) {
         if (ps_cmp_bytes(&cw_rt, &cw_snap, sizeof(cw_rt)) != 0) rep->rewind_errors++;
     }
 
+    /* 2c. Adversarial F_65521 boundaries (0, 65520), multi-edge paradox (dim_h1 >= 2),
+     *     repeated N5 involutory rewind (memcmp == 0), and fail-closed n2_vault tamper */
+    if (ps_fq_add(65520u, 1u) != 0u || ps_fq_sub(0u, 1u) != 65520u ||
+        ps_fq_mul(65520u, 65520u) != 1u || ps_fq_inv(65520u) != 65520u ||
+        ps_fq_inv(0u) != 0u || ps_fq_reduce(0ULL) != 0u ||
+        ps_fq_reduce(65520ULL) != 65520u || ps_fq_reduce(65521ULL) != 0u) {
+        rep->f65521_errors++;
+    }
+    {
+        psheaf_init(cav, 6u, PS_FIELD_F2, 0x5053484541463031ULL);
+        psheaf_add_edge(cav, 0u, 1u, 1u, 1u, 0u, 1u);
+        psheaf_add_edge(cav, 1u, 2u, 1u, 1u, 0u, 1u);
+        psheaf_add_edge(cav, 2u, 0u, 1u, 1u, 1u, 1u);
+        psheaf_add_edge(cav, 3u, 4u, 1u, 1u, 0u, 1u);
+        psheaf_add_edge(cav, 4u, 5u, 1u, 1u, 0u, 1u);
+        psheaf_add_edge(cav, 5u, 3u, 1u, 1u, 1u, 1u);
+
+        ps_zero_bytes(&req, sizeof(req));
+        req.opcode = PS_OP_COMPUTE_H0_H1;
+        req.field_mode = PS_FIELD_F2;
+        req.flags = 1u;
+        req.epoch = 3u;
+        ps_hwm1_sign32(&req, cav->hwm1_key);
+        if (psheaf_compute_hwm1(cav, &req, &resp) != PS_OK || resp.dim_h1 != 2u) rep->f2_errors++;
+
+        PsEdge16 m_edges[6];
+        uint8_t m_states[6];
+        ps_copy_bytes(m_edges, cav->edges, sizeof(m_edges));
+        ps_copy_bytes(m_states, cav->hwm1_edge_state, sizeof(m_states));
+        uint64_t m_seal_xor = cav->l1_seal.xor_acc;
+
+        for (uint32_t cyc = 0u; cyc < 2u; ++cyc) {
+            req.opcode = PS_OP_REPAIR_N2;
+            req.aux = 0u;
+            ps_hwm1_sign32(&req, cav->hwm1_key);
+            if (psheaf_repair_n2_hwm1(cav, &req, &resp) != PS_OK || resp.dim_h1 != 0u ||
+                cav->n5_top != 2u) rep->f2_errors++;
+
+            /* Tampered n2_vault delta_mac must fail closed WITHOUT decrementing n5_top */
+            if (cyc == 0u && cav->n2_count > 0u) {
+                uint32_t saved_top = cav->n5_top;
+                uint32_t saved_n2 = cav->n2_count;
+                cav->n2_vault[cav->n2_count - 1u].delta_mac ^= 1ULL;
+                req.opcode = PS_OP_REWIND_N5;
+                req.aux = 1u;
+                ps_hwm1_sign32(&req, cav->hwm1_key);
+                if (psheaf_rewind_n5_hwm1(cav, &req, &resp) != PS_ERR_PASS_H_TAMPER ||
+                    cav->n5_top != saved_top || cav->n2_count != saved_n2) {
+                    rep->rewind_errors++;
+                }
+                cav->n2_vault[cav->n2_count - 1u].delta_mac ^= 1ULL;
+            }
+
+            req.opcode = PS_OP_REWIND_N5;
+            req.aux = 2u;
+            ps_hwm1_sign32(&req, cav->hwm1_key);
+            if (psheaf_rewind_n5_hwm1(cav, &req, &resp) != PS_OK ||
+                ps_cmp_bytes(m_edges, cav->edges, sizeof(m_edges)) != 0 ||
+                (cyc == 0u && ps_cmp_bytes(m_states, cav->hwm1_edge_state, sizeof(m_states)) != 0) ||
+                ps_hwm1_state_n3a(cav->hwm1_edge_state[2]) != PS_N3A_PARADOX_QUAR ||
+                ps_hwm1_state_n3a(cav->hwm1_edge_state[5]) != PS_N3A_PARADOX_QUAR ||
+                cav->l1_seal.xor_acc != m_seal_xor) {
+                rep->rewind_errors++;
+            }
+        }
+    }
+
     /* 3. 128/128 Pass-H + 256/256 HWM1 single-bit tamper refusal */
     rep->pass_h_tamper_tested = 128u;
     for (uint32_t bit = 0u; bit < 128u; ++bit) {
@@ -823,6 +898,7 @@ static int ps_hex_nibble(char c) {
 
 static int ps_cli_verify_hwm1_stdin(void) {
     char buf[256];
+    ps_zero_bytes(buf, sizeof(buf));
     if (!fgets(buf, (int)sizeof(buf), stdin)) {
         fprintf(stderr, "psheaf: empty HWM1 stdin\n");
         return 1;
@@ -837,12 +913,20 @@ static int ps_cli_verify_hwm1_stdin(void) {
         }
         raw[i] = (uint8_t)((hi << 4) | lo);
     }
+    if (buf[128] != '\0' && buf[128] != '\n' && buf[128] != '\r') {
+        fprintf(stderr, "psheaf: trailing garbage after HWM1 frame\n");
+        return 2;
+    }
     PsHwm1Frame64 in_f;
     ps_copy_bytes(&in_f, raw, 64u);
     uint64_t bridge_key = 0x5053484541463031ULL;
     if (!ps_hwm1_verify64_inbound(&in_f, bridge_key)) {
         fprintf(stderr, "psheaf: FAIL-CLOSED HWM1 inbound MAC mismatch!\n");
         return 3;
+    }
+    if (in_f.n_verts < 3u || in_f.n_verts > PS_MAX_VERTS) {
+        fprintf(stderr, "psheaf: invalid vertex count in HWM1 frame\n");
+        return 2;
     }
     psheaf_init(&g_ps_cav, in_f.n_verts, in_f.field_mode, bridge_key);
     uint64_t bits = in_f.cocycle_mask_lo;

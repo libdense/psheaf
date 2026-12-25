@@ -4,7 +4,7 @@ WASM_CC  ?= clang
 NVCC     ?= nvcc
 NVCC_CC  ?= clang-14
 LEAN     ?= $(shell command -v lean 2>/dev/null || echo $(HOME)/.elan/bin/lean)
-GLEAN    ?= $(shell command -v glean 2>/dev/null || echo /home/meganerd/colony-workflows/glean/.build/toolchain/bin/glean)
+GLEAN    ?= $(shell command -v glean 2>/dev/null || echo $(HOME)/colony-workflows/glean/.build/toolchain/bin/glean)
 
 LAW_INCS := build/psheaf_cohomology.inc build/psheaf_repair_hwm1.inc
 
@@ -12,7 +12,7 @@ CFLAGS   := -O3 -std=c11 -Wall -Wextra -Werror -ffp-contract=off -Iinclude -Ibui
 WFLAGS   := --target=wasm32 -Oz -msimd128 -mbulk-memory -fno-builtin -nostdlib -fvisibility=hidden -ffp-contract=off -Wall -Wextra -Werror -Iinclude -Ibuild -Wl,--strip-all
 NVCC_FLAGS := -ccbin $(NVCC_CC) -O3 --fmad=false -Iinclude -Ibuild -Xptxas=-v,--warn-on-local-memory-usage,--warn-on-spills
 
-.PHONY: all laws native wasm cuda lean test bench verify-glean-true verify-asan-ubsan verify-zero-fma verify-cuda-parity check-loc clean
+.PHONY: all laws native wasm cuda lean test bench glean-true verify-glean-true verify-asan-ubsan verify-zero-fma verify-cuda-parity check-loc clean
 
 all: laws native wasm
 
@@ -46,6 +46,8 @@ bin/psheaf_gpu_sm75.cubin: include/psheaf_abi.h cuda/psheaf_gpu.cu $(LAW_INCS)
 
 lean:
 	$(LEAN) -DwarningAsError=true lean/PsheafProofs.lean
+
+glean-true: verify-glean-true
 
 verify-glean-true: include/psheaf_abi.h src/psheaf_core.c $(LAW_INCS)
 	@mkdir -p bin
